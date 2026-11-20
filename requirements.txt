@@ -1,0 +1,16 @@
+# ---- Week 1: perception + action (all local, no cloud API) ----
+mss>=9.0              # fast cross-platform screenshot (FR-001)
+Pillow>=10.0
+numpy>=1.24
+opencv-python>=4.8    # drawing boxes / image diff (use opencv-python-headless on servers)
+PyAutoGUI>=0.9.54     # mouse / keyboard (FR-101, FR-102)
+pynput>=1.7           # unicode text input fallback (Chinese typing)
+PyYAML>=6.0
+uiautomation>=2.0; sys_platform == "win32"   # UI element tree (ground truth + perception)
+
+# ---- OCR: install ONE of these (FR-002) ----
+easyocr>=1.7          # pulls torch; models must be pre-downloaded for intranet use
+# paddleocr>=2.7      # + paddlepaddle (or paddlepaddle-gpu); better for Chinese UI text
+
+# ---- dev ----
+pytest>=7.0

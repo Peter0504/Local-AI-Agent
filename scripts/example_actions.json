@@ -1,0 +1,9 @@
+[
+  {"action": "move", "x": 200, "y": 200, "reason": "warm-up move"},
+  {"action": "hotkey", "keys": ["ctrl", "l"], "reason": "focus browser address bar (Linux/Windows)"},
+  {"action": "type", "text": "hello gui agent"},
+  {"action": "key", "key": "esc"},
+  {"action": "scroll", "amount": -3, "x": 600, "y": 400},
+  {"action": "wait", "seconds": 0.5},
+  {"action": "done"}
+]

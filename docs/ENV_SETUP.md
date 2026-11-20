@@ -1,0 +1,1 @@
+Windows 11, the Python version, RTX 3060 Ti 8 GB, CUDA 13.3, the PyTorch version, and the problems you hit today. The source command not working in cmd, the CPU-only PyTorch, and Paddle not supporting Python 3.14 are exactly the details this file should record.

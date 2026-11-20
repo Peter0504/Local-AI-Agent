@@ -1,0 +1,68 @@
+# Default runtime config. Copy to config/local.yaml to override (local.yaml is git-ignored).
+capture:
+  monitor: 1              # mss index: 0 = all monitors stitched, 1 = primary
+  save_dir: runs          # screenshots / overlays / jsonl logs (local disk only, NFR-001)
+
+ocr:
+  engine: easyocr         # easyocr | paddleocr | none
+  languages: [ch_sim, en] # easyocr codes (paddle's "ch" models read Chinese + English)
+  use_gpu: false
+  model_dir: models/ocr   # pre-downloaded weights live here (intranet: no download)
+  allow_download: false   # MUST stay false on intranet machines
+  min_confidence: 0.40    # drop OCR boxes below this score
+  min_text_len: 1
+  batch_size: 1           # easyocr recognizer batch; try 8-16 on GPU
+  # PaddleOCR only (engine: paddleocr). mobile = fast; server = more accurate, ~3x slower
+  paddle_det_model: PP-OCRv5_mobile_det
+  paddle_rec_model: PP-OCRv5_mobile_rec
+  max_side: 1920          # downscale long side before OCR for speed (NFR-102: <2s); 0 = off
+
+uia:                      # UI Automation as a second perception source (Windows)
+  enabled: true           # read the target window's controls: exact names + text content
+  max_elements: 1500      # cap per perception (big web pages / spreadsheets can have thousands)
+  time_budget: 2.0        # seconds per tree walk; what was read so far is kept
+
+executor:
+  dry_run: false          # true = log actions but don't move the real mouse
+  pause: 0.05             # pyautogui.PAUSE between calls
+  move_duration: 0.15     # seconds a DRAG glides. Clicks/moves always jump straight to the target
+                          #   (a glide hovers things on the way, e.g. switches an open menu; integration test new_tab)
+  failsafe: true          # slam mouse to a screen corner to abort (pyautogui FAILSAFE)
+  max_text_len: 500
+  type_method: unicode    # unicode | clipboard | auto. Measured with `run check type-check` (14 cases):
+                          #   unicode@20ms 14/14 in 3 runs (MS Pinyin 中文 x2, ENG layout); no side effects
+                          #   clipboard 14/14, 14/14, 13/14 (ENG layout: Chinese -> '??', fixed via CF_LOCALE)
+                          #   auto: IME swallows ASCII in 中文 mode + drops/repeats in mixed text
+  char_delay: 0.02        # s between chars for type_method=unicode. Measured (Win11 Notepad, MS Pinyin):
+                          # 2 ms -> 7/14 exact (repeats/drops), 10 ms -> 14/14; 20 ms = 2x safety margin
+
+verify:
+  settle_seconds: 0.6     # wait for UI to react before re-capturing
+  change_threshold: 0.002 # fraction of pixels that must change to count as "screen changed"
+
+# Apps the agent may open (NFR-002 allow-list). open_app with any other name is refused.
+#   aliases:         names to look for in Start-menu/desktop shortcuts (and to type in Start search)
+#   processes:       executable names; used to find the app's windows (more reliable than titles)
+#   launch:          optional explicit command / path when there is no shortcut
+#   login_max_width: a window narrower than this = login screen (WeChat's QR window is ~280 px)
+#   login_keywords:  visible words that mean "logged out" -> state=login_required (VERIFY on your PC)
+apps:
+  wechat_path:            # optional: full path to Weixin.exe / WeChat.exe or its .lnk; empty = auto-detect
+  微信:
+    aliases: [微信, WeChat, Weixin]
+    processes: [Weixin.exe, WeChat.exe]
+    login_max_width: 500
+    login_keywords: [进入微信, 扫码登录, 切换账号]
+  记事本:
+    aliases: [记事本, Notepad]
+    processes: [notepad.exe]
+    launch: notepad.exe
+  Chrome:
+    aliases: [Google Chrome, Chrome]
+    processes: [chrome.exe]
+  Edge:
+    aliases: [Microsoft Edge, Edge]
+    processes: [msedge.exe]
+  WPS:
+    aliases: [WPS Office, WPS]
+    processes: [wps.exe, et.exe, wpp.exe]

@@ -1,0 +1,44 @@
+# Python / tools
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.venv-*/
+
+# Windows shortcuts (personal, point to your own paths)
+*.lnk
+
+# generated at run time: screenshots, logs, step images (may show your real desktop)
+runs/
+logs/
+
+# downloaded OCR models (large; see docs/OFFLINE_MODELS.md)
+models/
+
+# personal settings (paths, overrides)
+config/local.yaml
+
+# collected / generated on your machine - real screenshots and test files, never commit
+data/uia_samples/
+data/dummy_files/
+# OCR test screenshots of your own desktop: keep only the synthetic samples
+data/test_images/*
+!data/test_images/sample_*.png
+
+# ---- kept on this machine only: tests and measurement tools (not part of the agent) ----
+tests/
+pytest.ini
+.vscode/
+data/
+docs/WEEK1_PLAN.md
+docs/WEEK1_REPORT.md
+scripts/action_checks.py
+scripts/integration_test.py
+scripts/explain_session.py
+scripts/archive/
+gui_agent/perception/ui_eval.py
+gui_agent/action/hover_check.py
+gui_agent/action/type_check.py
+gui_agent/action/hotkey_check.py
+gui_agent/action/action_check.py
+gui_agent/action/sandbox_targets.py
