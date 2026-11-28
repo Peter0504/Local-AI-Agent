@@ -60,6 +60,31 @@ class OCREngine(ABC):
         self.last_elapsed = time.perf_counter() - t0
         return [OCRItem(id=i, text=t, bbox=b, confidence=c) for i, (t, b, c) in enumerate(items)]
 
+    def recognize_region(self, image: Image.Image, box, zoom: float = 2.0,
+                         min_confidence: float | None = None) -> list[OCRItem]:
+        """OCR of ONE small region, enlarged `zoom` times first; boxes come back in `image` pixels.
+        Small UI text is read far better enlarged (zoom-in technique of local-computer-use-agent).
+        Measured: the whole-window pass read only 17 texts of a WeChat window and missed the chat
+        title "文件传输助手" (14 px) completely. A 1600 x 50 strip x2 costs a fraction of a full pass."""
+        x1, y1, x2, y2 = (int(round(v)) for v in box)
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(image.width, x2), min(image.height, y2)
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return []
+        crop = image.crop((x1, y1, x2, y2))
+        if zoom != 1.0:
+            crop = crop.resize((int(crop.width * zoom), int(crop.height * zoom)), Image.LANCZOS)
+        threshold = self.min_confidence if min_confidence is None else min_confidence
+        out = []
+        for poly, text, conf in self._recognize(np.asarray(crop.convert("RGB"))):
+            text = text.strip()
+            if conf < threshold or not text or _PUNCT_ONLY.match(text):
+                continue
+            b = BBox.from_polygon(poly).scaled(1.0 / zoom)
+            out.append(OCRItem(id=len(out), text=text, bbox=BBox(b.x1 + x1, b.y1 + y1, b.x2 + x1, b.y2 + y1),
+                               confidence=float(conf)))
+        return out
+
     def _downscale(self, image: Image.Image) -> tuple[Image.Image, float]:
         long_side = max(image.size)
         if not self.max_side or long_side <= self.max_side:

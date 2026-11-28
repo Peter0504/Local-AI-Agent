@@ -86,6 +86,91 @@ def find_shortcut(aliases: list[str], dirs: list[str]) -> str | None:
     return best
 
 
+# "打开浏览器" names no browser: these words mean the user's DEFAULT browser (Windows setting).
+def known_folders() -> dict[str, str]:
+    """{"Desktop": path, "Documents": path} of THIS user, read from Windows (the Desktop may be
+    redirected to OneDrive). Given to the model so "save to the desktop" = one typed path instead of
+    clicking through the Save dialog (measured: it ended in drive C and a Steam folder, 15 steps)."""
+    import sys
+
+    if sys.platform != "win32":
+        return {}
+    import ctypes
+
+    out = {}
+    for name, csidl in (("Desktop", 0x10), ("Documents", 0x05)):
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(0, csidl, 0, 0, buf) == 0:
+            out[name] = buf.value
+    return out
+
+
+BROWSER_WORDS = ["浏览器", "默认浏览器", "browser", "web browser", "default browser"]
+
+
+def default_browser() -> dict | None:
+    """The Windows default browser, read live - no browser names stored in the agent:
+    {"name": "Microsoft Edge", "exe": "msedge.exe", "path": "C:\\...\\msedge.exe"} or None.
+    Same source Windows uses to open a link: the user's https choice (UserChoice ProgId) -> that
+    ProgId's open command (program path) and its ApplicationName (display name)."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    try:
+        key = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            progid = winreg.QueryValueEx(k, "ProgId")[0]
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, progid + r"\shell\open\command") as k:
+            cmd = winreg.QueryValueEx(k, "")[0]
+    except OSError:
+        return None
+    name = ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, progid + r"\Application") as k:
+            name = winreg.QueryValueEx(k, "ApplicationName")[0]
+    except OSError:
+        pass
+    return browser_from_command(cmd, name)
+
+
+def browser_from_command(cmd: str, name: str = "") -> dict | None:
+    """'"C:\\Program Files\\...\\chrome.exe" --single-argument %1' -> name / exe / path.
+    A name like "@C:\\...dll,-123" is a resource reference, not text: then the program's file name."""
+    cmd = (cmd or "").strip()
+    import ntpath   # registry paths are always Windows paths (also when the tests run on Linux)
+
+    path = cmd.split('"')[1] if cmd.startswith('"') else (cmd.split() or [""])[0]
+    exe = ntpath.basename(path)
+    if not exe.lower().endswith(".exe"):
+        return None
+    if not name or name.startswith("@"):
+        name = ntpath.splitext(exe)[0]
+    return {"name": name.strip(), "exe": exe, "path": path}
+
+
+def shortcut_names(spec: "AppSpec") -> list[str]:
+    """Aliases to look for in shortcut file names: NOT the generic 浏览器 / browser - those would
+    match "QQ浏览器.lnk" and start another browser."""
+    return [a for a in spec.aliases if a.lower() not in {w.lower() for w in BROWSER_WORDS}]
+
+
+def add_default_browser(specs: dict[str, "AppSpec"], info: dict | None) -> str | None:
+    """Make the default browser openable as 浏览器 / browser. If the config already lists it (same
+    process), that entry gets the words; otherwise an entry is created from the registry data -
+    so ANY default browser works without being written in the config. Returns its name."""
+    if not info:
+        return None
+    exe = info["exe"].lower()
+    for spec in specs.values():
+        if exe in (p.lower() for p in spec.processes):
+            spec.aliases += [w for w in BROWSER_WORDS if w not in spec.aliases]
+            return spec.name
+    spec = AppSpec(info["name"], [info["name"], *BROWSER_WORDS], [info["exe"]], launch=info["path"])
+    specs[spec.name] = spec
+    return spec.name
+
+
 class AppLauncher:
     def __init__(
         self,
@@ -109,6 +194,17 @@ class AppLauncher:
         self.check_state = check_state
         self.shortcut_dirs = shortcut_dirs if shortcut_dirs is not None else default_shortcut_dirs()
         self.sleep, self.clock = sleep, clock
+        self.default_browser: str | None = None       # set by build_launcher (Windows setting)
+
+    def available(self, spec: AppSpec) -> bool:
+        """Can this app be opened HERE: running, a launch command, or a shortcut on this PC.
+        Only these are offered to the model - it should not pick a browser that is not installed
+        (that would end in the Start-menu search fallback, which may search the web)."""
+        return bool(self.find_windows(spec.processes) or spec.launch
+                    or find_shortcut(shortcut_names(spec), self.shortcut_dirs))
+
+    def available_specs(self) -> list[AppSpec]:
+        return [s for s in self.specs.values() if self.available(s)]
 
     def resolve(self, name: str) -> AppSpec:
         n = name.strip().lower()
@@ -143,7 +239,7 @@ class AppLauncher:
         if win:
             res.method = "already_running"
         else:
-            shortcut = find_shortcut(spec.aliases, self.shortcut_dirs)
+            shortcut = find_shortcut(shortcut_names(spec), self.shortcut_dirs)
             try:
                 if shortcut:
                     res.method, res.launched_from = "shortcut", shortcut
@@ -173,8 +269,12 @@ class AppLauncher:
             return res
 
         self.sleep(settle)  # first paint after launch / restore
+        process = win.get("process")
         win = self.window_info(win["hwnd"]) or win
+        # "process" must survive: the agent checks the next screenshot is really THIS program's window.
+        # (It was dropped here - so a failed activation, WeChat still in front, was reported as OK.)
         res.window = {k: win[k] for k in ("hwnd", "title", "left", "top", "width", "height") if k in win}
+        res.window["process"] = process
         res.state = self.check_state(spec, win) if self.check_state else "unknown"
         res.success = True
         res.elapsed = self.clock() - t0
@@ -216,5 +316,9 @@ def build_launcher(cfg: dict, capturer=None, ocr=None, backend=None) -> AppLaunc
         time.sleep(1.5)  # let Windows Search find it
         backend.press("enter")
 
-    return AppLauncher(specs_from_config(cfg.get("apps", {})), windows_of_process, activate_window, window_info,
-                       start_search=start_search, check_state=check_state)
+    specs = specs_from_config(cfg.get("apps", {}))
+    browser = add_default_browser(specs, default_browser())
+    launcher = AppLauncher(specs, windows_of_process, activate_window, window_info,
+                           start_search=start_search, check_state=check_state)
+    launcher.default_browser = browser
+    return launcher

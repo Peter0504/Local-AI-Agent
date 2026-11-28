@@ -31,10 +31,10 @@ class Perceiver:
         t1 = time.perf_counter()
         items = self.ocr.recognize(img)
         t2 = time.perf_counter()
-        elements, ui_error = [], None
+        elements, ui_error, ui_stats = [], None, {}
         if self.ui_reader is not None and hwnd:
             try:
-                elements, _ = self.ui_reader(info, hwnd)
+                elements, ui_stats = self.ui_reader(info, hwnd)
             except Exception as e:  # noqa: BLE001  UIA is an extra source: never let it break perception
                 ui_error = f"{type(e).__name__}: {e}"
         t3 = time.perf_counter()
@@ -45,6 +45,7 @@ class Perceiver:
             timings={"capture": t1 - t0, "ocr": t2 - t1, "uia": t3 - t2, "total": t3 - t0},
             ui_elements=elements,
             ui_error=ui_error,
+            ui_stats=dict(ui_stats or {}),
         )
         if self.save:
             res.image_path = self.capturer.save(img, prefix)

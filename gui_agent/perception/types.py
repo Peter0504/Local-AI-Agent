@@ -125,6 +125,8 @@ class PerceptionResult:
     image_path: str | None = None
     ui_elements: list = field(default_factory=list)
     ui_error: str | None = None      # why UIA reading failed, if it did (perception then = OCR only)
+    ui_stats: dict = field(default_factory=dict)  # UIA read: kept, visited, truncated (time/size limit), seconds
+    window: dict = field(default_factory=dict)    # which window this is: {"title", "process", "hwnd"} (agent)
 
     def all_text(self) -> list[str]:
         """Every piece of text perception knows about: OCR boxes + UIA names + UIA text content.
@@ -148,6 +150,8 @@ class PerceptionResult:
             "ocr_items": [it.to_dict() for it in self.ocr_items],
             "ui_elements": [e.to_dict() for e in self.ui_elements],
             "ui_error": self.ui_error,
+            "ui_stats": self.ui_stats,
+            "window": self.window,
         }
         if include_image:
             d["image"] = self.image

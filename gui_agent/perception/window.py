@@ -107,6 +107,8 @@ def windows_of_process(exe_names: list[str], min_size: int = 200) -> list[dict]:
         exe = process_name(hwnd)
         if exe.lower() not in wanted:
             return True
+        if window_class(hwnd) in SHELL_CLASSES:   # explorer.exe also owns the desktop and the taskbar:
+            return True                          # they are not "the File Explorer window"
         length = user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
@@ -124,6 +126,27 @@ def windows_of_process(exe_names: list[str], min_size: int = 200) -> list[dict]:
 
 
 SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}  # desktop + taskbars
+CONSOLE_CLASSES = {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}             # cmd / Windows Terminal
+
+
+def open_windows(min_size: int = 150) -> list[dict]:
+    """Titled, visible app windows, top of the Z-order first: [{"title", "hwnd", "foreground", "process"}].
+    Leaves out the desktop/taskbars and console windows (the agent's own terminal is not a target)."""
+    out = []
+    for w in find_windows(""):
+        try:
+            cls = window_class(w["hwnd"])
+        except OSError:
+            continue
+        if cls in SHELL_CLASSES or cls in CONSOLE_CLASSES or w["width"] < min_size or w["height"] < min_size:
+            continue
+        try:
+            proc = process_name(w["hwnd"])
+        except OSError:
+            proc = ""
+        out.append({"title": w["title"], "hwnd": w["hwnd"], "foreground": is_foreground(w["hwnd"]), "process": proc,
+                    "width": w["width"], "height": w["height"]})
+    return out
 
 
 def window_class(hwnd) -> str:
@@ -141,6 +164,21 @@ def is_foreground(hwnd) -> bool:
     import ctypes
 
     return int(ctypes.windll.user32.GetForegroundWindow() or 0) == int(hwnd)
+
+
+def maximize_window(hwnd) -> str:
+    """Maximise a MAIN window - one that has a maximise button; dialogs (e.g. WeChat's 选择文件)
+    have none and are left alone. -> "already" | "maximised" | "not maximisable" | "failed"."""
+    _require_windows()
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    if user32.IsZoomed(hwnd):
+        return "already"
+    if not user32.GetWindowLongW(hwnd, -16) & 0x00010000:      # GWL_STYLE & WS_MAXIMIZEBOX
+        return "not maximisable"
+    user32.ShowWindow(hwnd, 3)                                 # SW_MAXIMIZE
+    return "maximised" if user32.IsZoomed(hwnd) else "failed"
 
 
 def window_info(hwnd) -> dict | None:
@@ -168,6 +206,37 @@ def activate_window(hwnd) -> None:
     user32.keybd_event(0x12, 0, 0, 0)
     user32.keybd_event(0x12, 0, 2, 0)
     user32.SetForegroundWindow(hwnd)
+    if _foreground_is(hwnd):
+        return
+    # Measured: with WeChat in front, Chrome did not come to the front this way (3 of 3 runs).
+    # Fallback 1: share the input state of the window in front for a moment (AttachThreadInput),
+    # then it allows the switch. Fallback 2: minimise + restore, which Windows always lets through.
+    import time
+
+    fg = user32.GetForegroundWindow()
+    fg_thread = user32.GetWindowThreadProcessId(fg, None)
+    me = ctypes.windll.kernel32.GetCurrentThreadId()
+    attached = bool(fg_thread and fg_thread != me and user32.AttachThreadInput(me, fg_thread, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(me, fg_thread, False)
+    if _foreground_is(hwnd):
+        return
+    user32.ShowWindow(hwnd, 6)   # SW_MINIMIZE
+    time.sleep(0.2)
+    user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+
+
+def _foreground_is(hwnd) -> bool:
+    import ctypes
+    import time
+
+    time.sleep(0.15)
+    return int(ctypes.windll.user32.GetForegroundWindow() or 0) == int(hwnd)
 
 
 def close_window(hwnd) -> None:

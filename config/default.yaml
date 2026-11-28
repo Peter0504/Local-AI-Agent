@@ -53,16 +53,67 @@ apps:
     processes: [Weixin.exe, WeChat.exe]
     login_max_width: 500
     login_keywords: [进入微信, 扫码登录, 切换账号]
+    adapter: wechat         # gui_agent/adapters/wechat.py: reads the chat title / message box (OCR + layout)
+    maximize: true          # measured: maximised, OCR found 37 texts instead of 19, title confidence 0.41 vs 0.16
+    # Layer 1 - keyboard: shown to the model whenever a WeChat window is in front. WeChat has no UI
+    # Automation; an empty message box has no text, so it gets no mark (measured: the model typed into
+    # the file icon, OCR'd as "曰", 5 times). Edit if your WeChat sends with Ctrl+Enter.
+    hints: >-
+      The open chat's name is the title at the top of the chat. To open another chat, click it in
+      the chat list on the left (or Ctrl+F, type the name WITHOUT \n, click the result).
+      In an open chat the cursor is already in the message box: type the message WITHOUT a mark
+      (mark 0) ending with \n to send it. Icons above the message box (file, emoji, screenshot)
+      are not the message box. Never press esc in the main window - it hides WeChat.
+    # Layer 2 - verify: Enter / 发送 in WeChat only while the open chat's title is one of these chats.
+    # Dummy data only (PRD risk #4). Check what is read:  python scripts\wechat_title.py
+    send_to: [文件传输助手]
+    # optional: where the title is, in 96-DPI px from the window's left / top edge - NOT fractions of
+    # the window (the chat list has a fixed width; window size and Windows scaling do not matter).
+    # Default in WeChatAdapter.TITLE_BAND (measured: list ends at x 300, title text at y 55):
+    # chat_title_area: {left: 305, top: 30, bottom: 80}
   记事本:
     aliases: [记事本, Notepad]
     processes: [notepad.exe]
     launch: notepad.exe
+    adapter: notepad        # gui_agent/adapters/notepad.py
+    # Notepad restores the last session's tabs; one whose file is gone shows "Cannot find the ... file."
+    # with an OK button and blocks typing / Ctrl+N. Confirmed automatically before every read - only
+    # such NOTICES (these words + only these buttons); a "save?" choice is never touched.
+    dismiss_missing_file:
+      messages: [Cannot find, 找不到]
+      buttons: [OK, 确定]
   Chrome:
     aliases: [Google Chrome, Chrome]
     processes: [chrome.exe]
   Edge:
     aliases: [Microsoft Edge, Edge]
     processes: [msedge.exe]
+  文件资源管理器:           # file tasks (open a file / folder); desktop + taskbar are excluded
+    aliases: [文件资源管理器, 资源管理器, File Explorer, Explorer]
+    processes: [explorer.exe]
+    launch: explorer.exe
   WPS:
     aliases: [WPS Office, WPS]
     processes: [wps.exe, et.exe, wpp.exe]
+  # The Windows DEFAULT browser needs no entry: it is read from the registry at start and can be
+  # opened as 浏览器 / browser. List a browser here only to allow it by name when it is NOT the default.
+
+vlm:                      # local multimodal model via Ollama (Week 2). NFR-001: base_url must be this machine.
+  model: qwen3.5:4b       # chosen by `run vlm-check` (docs/WEEK2_PLAN.md): 100% on GPU, 0.7 s/answer.
+                          #   qwen3.5:9b was slightly more precise but only 88% fits on an 8 GB GPU next to
+                          #   other apps -> 1.3-8.5 s/answer. Compare others: run vlm-check --models ...
+  base_url: http://127.0.0.1:11434
+  temperature: 0.0        # deterministic: same screen -> same answer
+  num_ctx: 8192           # tokens of context (prompt + image + answer); more = more VRAM
+  max_side: 1280          # long side of the image sent to the model (rounded to multiples of 32)
+  think: false            # Qwen3.5 "thinking" mode off: much faster, enough for single steps
+  keep_alive: 10m         # keep weights loaded between steps
+  timeout: 60             # seconds per model call (normal: 1-3 s; a stuck call must not freeze the agent)
+  num_predict: 300        # max tokens per answer (an action is ~30-80); stops a rambling model early
+  coords: norm1000        # how the model's points are read: norm1000 | pixels. Measured for Qwen3.5 with
+                          #   `run vlm-check --both-conventions`: norm1000 40 hits vs pixels 1 (4 runs)
+
+agent:                    # the perceive -> plan -> act loop (Week 2)
+  max_steps: 15           # model decisions per task before giving up (status max_steps)
+  notify: true            # at the end: sound + the terminal back in front + its taskbar button flashes
+  max_marks: 120          # numbered elements listed for the model (Explorer has ~250 UIA controls)

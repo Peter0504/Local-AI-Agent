@@ -199,6 +199,132 @@ def cmd_bench(cfg, args):
     print("NFR-102 (<2000 ms):", "PASS" if statistics.mean(r["total"] for r in runs) < 2 else "FAIL")
 
 
+def _apps_for_model(cfg, launcher=None) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """(names shown to the model, (name, aliases) the reply is validated against).
+    With a launcher (Windows): only apps that can be opened on THIS PC, and the default browser
+    also answers to 浏览器 / browser. Plain names only - with "Chrome (Google Chrome)" in the list
+    the model copied the whole string as the app name."""
+    from .planning.validate import allowed_apps
+
+    if launcher is None:
+        apps = allowed_apps(cfg.get("apps", {}))
+        return [n for n, _ in apps], apps
+    specs = launcher.available_specs()
+    names = [s.name + (" (default browser)" if s.name == launcher.default_browser else "") for s in specs]
+    return names, [(s.name, list(s.aliases)) for s in specs]
+
+
+def cmd_plan(cfg, args):
+    """Task decomposition only (FR-203): instruction -> goal states. Text only, nothing on screen."""
+    from .planning.planner import looks_conditional, plan_task_full
+    from .planning.vlm import build_vlm
+
+    launcher = None
+    if sys.platform == "win32":
+        from .action.apps import build_launcher
+
+        launcher = build_launcher(cfg)
+    t0 = time.perf_counter()
+    subtasks, must_act, err = plan_task_full(build_vlm(cfg["vlm"]), " ".join(args.task),
+                                             _apps_for_model(cfg, launcher)[0])
+    print("task type:", "DO IT NOW" if must_act else "MAKE SURE (an existing result counts)",
+          "- by rule (conditional phrasing)" if looks_conditional(" ".join(args.task)) else "- by the model")
+    for i, s in enumerate(subtasks, 1):
+        print(f"{i}. {s}")
+    print(f"({time.perf_counter() - t0:.1f}s)" + (f"  planner fallback: {err}" if err else ""))
+    return 0 if not err else 1
+
+
+def cmd_step(cfg, args):
+    """ONE agent step, NOT executed: perception -> prompt -> model -> validation. Shows and saves
+    everything the model saw and answered, so the prompt can be checked on real screens."""
+    import os
+
+    from .action.safety import SafetyGuard
+    from .perception.window import open_windows
+    from .pipeline import build_runner
+    from .planning.planner import plan_task
+    from .planning.prompt import build_step_prompt
+    from .planning.validate import retry_note, validate_reply
+    from .planning.vlm import build_vlm
+
+    task = " ".join(args.task)
+    runner = build_runner(cfg, dry_run=True)
+    region_fn = _focus_target(runner, args)
+    vlm = build_vlm(cfg["vlm"])
+    app_names, apps = _apps_for_model(cfg, getattr(getattr(runner, "executor", None), "launcher", None))
+    if args.subtasks:
+        plan, err = list(args.subtasks), None
+    else:
+        plan, err = plan_task(vlm, task, app_names)
+    p = runner.perceiver.perceive("step", region=region_fn() if region_fn else None)
+    wins = open_windows() if sys.platform == "win32" else []
+    agent_cfg = cfg.get("agent", {})
+    sp = build_step_prompt(task, plan, args.current - 1, p, app_names, wins,
+                           max_marks=agent_cfg.get("max_marks", 120), max_side=cfg["vlm"].get("max_side", 1280))
+    guard = SafetyGuard(cfg["executor"].get("max_text_len", 500))
+    replies, user = [], sp.user
+    for attempt in (1, 2):                                  # one retry with the refusal reason
+        r = vlm.ask(user, image=sp.image, system=sp.system, schema=sp.schema)
+        d = validate_reply(r.text, sp.marks, p, apps, guard, cfg["vlm"].get("coords", "norm1000"))
+        replies.append({"attempt": attempt, "reply": r.text, "seconds": round(r.seconds, 2), "decision": d.to_dict()})
+        if d.ok:                     # refused - blocked ones too - get ONE retry with the reason:
+            break                    # the model may choose a safe / allowed action instead
+        user = sp.user + retry_note(d)
+
+    out = os.path.join(cfg["capture"]["save_dir"], f"step_{time.strftime('%Y%m%d_%H%M%S')}")
+    os.makedirs(out, exist_ok=True)
+    sp.image.save(os.path.join(out, "marks.png"))
+    with open(os.path.join(out, "prompt.txt"), "w", encoding="utf-8") as f:
+        f.write("=== SYSTEM\n" + sp.system + "\n\n=== USER\n" + sp.user + "\n")
+    with open(os.path.join(out, "step.json"), "w", encoding="utf-8") as f:
+        json.dump({"task": task, "plan": plan, "plan_error": err, "current": args.current,
+                   "perception_s": round(p.timings.get("total", 0), 2), "ui_stats": p.ui_stats,
+                   "windows": wins, "marks": [m.to_dict() for m in sp.marks], "replies": replies},
+                  f, ensure_ascii=False, indent=1, default=str)
+
+    print("plan:" + (f"  (fallback: {err})" if err else ""))
+    for i, s in enumerate(plan, 1):
+        print(f"  {'>' if i == args.current else ' '} {i}. {s}")
+    print(f"perception {p.timings.get('total', 0):.1f}s, {len(sp.marks)} marks, {len(wins)} windows")
+    for x in replies:
+        d = x["decision"]
+        print(f"\nattempt {x['attempt']} ({x['seconds']}s): {' '.join(x['reply'].split())[:600]}")
+        print(f"  thought : {d['thought']}")
+        if d["ok"]:
+            where = f" mark {d['mark']}" if d["mark"] else (f" at {d['point']} on {d['under']!r} "
+                                                           f"(verified: {d['verified']})" if d["point"] else "")
+            print(f"  VALID   : {d['kind']}{where}" + (f" -> {d['terminal']}: {d['message']}" if d["terminal"] else ""))
+            for a in d["actions"]:
+                print(f"            {a}")
+            print(f"  expected: {d['expected']}")
+        else:
+            print(f"  REFUSED : {d['error']}" + ("  [blocked]" if d["blocked"] else ""))
+    print("\nNOT executed (dry run).  saved:", out)
+    return 0 if replies[-1]["decision"]["ok"] else 1
+
+
+def cmd_agent(cfg, args):
+    """FR-205: one natural-language instruction -> the whole agent runs (and really acts)."""
+    from .agent import build_agent
+    from .notify import notify_finished, remember_terminal
+
+    terminal = remember_terminal()          # NOW, while the user's terminal is still in front
+    task = " ".join(args.task)
+    if args.max_steps:
+        cfg.setdefault("agent", {})["max_steps"] = args.max_steps
+    agent = build_agent(cfg)
+    print(f"task: {task}\nHands off keyboard and mouse. To stop: move the mouse into a screen corner, or Ctrl+C.")
+    time.sleep(2)
+    r = agent.run(task)
+    bar = "=" * 70
+    print(f"\n{bar}\n  {'FINISHED' if r.ok else 'STOPPED'}: {r.status.upper()} after {r.steps} step(s), {r.seconds}s"
+          + (f"\n  {r.message}" if r.message else "") + f"\n  log: {r.session_dir}\n{bar}")
+    if cfg.get("agent", {}).get("notify", True) and not args.no_notify:
+        notify_finished(terminal, r.ok)     # sound + this terminal back in front + taskbar flash
+    return 0 if r.ok else 1
+
+
 def cmd_open_app(cfg, args):
     if sys.platform != "win32":
         print("open-app is Windows-only"); return 1
@@ -239,14 +365,29 @@ def main(argv=None):
     sm.add_argument("--app"); sm.add_argument("--window")
     sm.add_argument("--shapes", action="store_true", help="also add edge-detected boxes (default: only without UIA)")
     sm.add_argument("--max-side", type=int, default=1280)
+    ag = sub.add_parser("agent", help="run the agent on a natural-language task (really acts)")
+    ag.add_argument("task", nargs="+")
+    ag.add_argument("--max-steps", type=int, help="override agent.max_steps")
+    ag.add_argument("--no-notify", action="store_true", help="no sound / no terminal to front at the end")
+    pl = sub.add_parser("plan", help="break a task into goal states (local model, text only)")
+    pl.add_argument("task", nargs="+")
+    st = sub.add_parser("step", help="one agent step on the real screen, NOT executed: shows prompt, reply, check")
+    st.add_argument("task", nargs="+")
+    st.add_argument("--app"); st.add_argument("--window")
+    st.add_argument("--subtasks", nargs="+", help="use this plan instead of asking the planner")
+    st.add_argument("--current", type=int, default=1, help="which subtask (1-based) is the current one")
     oa = sub.add_parser("open-app"); oa.add_argument("app"); oa.add_argument("--timeout", type=float, default=20)
     oa.add_argument("--no-state", action="store_true", help="skip OCR login-state check (faster)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not args.verbose:   # one line per model call / COM cache: noise between the results
+        for noisy in ("httpx", "comtypes"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
     cfg = load_config(args.config)
     fn = {"capture": cmd_capture, "ocr": cmd_ocr, "click-text": cmd_click_text,
-          "run": cmd_run, "bench": cmd_bench, "open-app": cmd_open_app, "som": cmd_som}[args.cmd]
+          "run": cmd_run, "bench": cmd_bench, "open-app": cmd_open_app, "som": cmd_som,
+          "plan": cmd_plan, "step": cmd_step, "agent": cmd_agent}[args.cmd]
     return fn(cfg, args) or 0
 
 

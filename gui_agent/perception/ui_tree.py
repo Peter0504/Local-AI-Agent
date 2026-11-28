@@ -20,6 +20,15 @@ from dataclasses import dataclass, field
 
 from .types import BBox, ScreenInfo
 
+
+def clean_name(name: str | None) -> str:
+    """A control name as text: drop invisible FORMAT characters (Unicode category Cf: zero-width
+    space U+200B, joiners, direction marks, BOM...) that apps leave in names - Explorer's "复制" is
+    "复制\u200b\u200b". They break text matching and end up in the model's prompt."""
+    import unicodedata
+
+    return "".join(ch for ch in (name or "") if unicodedata.category(ch) != "Cf").strip()
+
 # Control types whose Name is normally rendered as visible text.
 TEXT_TYPES = {
     "ButtonControl", "MenuItemControl", "TextControl", "TabItemControl", "ListItemControl",
@@ -144,7 +153,7 @@ def read_ui_tree(screen: ScreenInfo, hwnd: int | None = None, max_depth: int = 3
             x2, y2 = min(screen.pixel_width, x2), min(screen.pixel_height, y2)
             if x2 - x1 <= 1 or y2 - y1 <= 1:
                 continue
-            name = (ctrl.Name or "").strip()
+            name = clean_name(ctrl.Name)
             ctype = ctrl.ControlTypeName
             bbox = BBox(x1, y1, x2, y2)
             value = read_value(ctrl) if read_values and ctype in VALUE_TYPES else None

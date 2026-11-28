@@ -28,6 +28,15 @@ SKIP_TYPES = {"WindowControl", "TitleBarControl", "PaneControl", "GroupControl",
               "SeparatorControl", "AppBarControl", "TabControl", "ListControl", "TreeControl", "TableControl",
               "DataGridControl"}
 PRIORITY = {"uia": 0, "ocr": 1, "shape": 2}
+# Text areas are often the biggest control in the window (Notepad's editor) - and the main target
+# for "click into the text" / fill. The "more than half the window = container" rule must not drop them.
+EDITABLE_TYPES = {"EditControl", "DocumentControl"}
+
+
+def is_container(e, window_area: int) -> bool:
+    """A UIA element that is chrome / a container, not something to act on."""
+    return (e.depth == 0 or e.control_type in SKIP_TYPES
+            or (e.bbox.area > 0.5 * window_area and e.control_type not in EDITABLE_TYPES))
 CLICKABLE_ROLES = {t.replace("Control", "") for t in CLICKABLE_TYPES}
 
 
@@ -38,6 +47,7 @@ class Mark:
     text: str        # control name / OCR text / "" for shape boxes
     role: str        # UIA control type without "Control", "text", or "box"
     bbox: BBox       # screenshot pixels
+    value: str = ""  # a text field's content (UIA Edit / ComboBox), listed as  = "..."
 
     @property
     def center(self) -> tuple[int, int]:
@@ -105,11 +115,13 @@ def collect_marks(p: PerceptionResult, shapes: bool | None = None, max_marks: in
     area = p.screen.pixel_width * p.screen.pixel_height
     cands = []
     for e in p.ui_elements:
-        if e.depth == 0 or e.control_type in SKIP_TYPES or e.bbox.area > 0.5 * area:
+        if is_container(e, area):
             continue
         if not e.name and not e.clickable:
             continue
-        cands.append(Mark(0, "uia", e.name, e.control_type.replace("Control", ""), e.bbox))
+        role = e.control_type.replace("Control", "")
+        value = (e.value or "").strip() if role in ("Edit", "ComboBox") else ""
+        cands.append(Mark(0, "uia", e.name, role, e.bbox, value))
     cands += [Mark(0, "ocr", it.text, "text", it.bbox) for it in p.ocr_items]
     if shapes or (shapes is None and not p.ui_elements):
         cands += [Mark(0, "shape", "", "box", b) for b in detect_shapes(p.image)]
@@ -193,7 +205,13 @@ def marks_prompt_text(marks: list[Mark]) -> str:
     """One line per mark, numbers identical to the badges: 7: [Button] 保存"""
     if not marks:
         return "(no elements detected)"
-    return "\n".join(f"{m.id}: [{m.role}] {m.text}" if m.text else f"{m.id}: [{m.role}] (no text)" for m in marks)
+    # a field's content says WHICH field it is (measured: the file name was typed into "Save as type:"
+    # 3x; listed as  = "Text documents (*.txt)"  that box is clearly not the name field)
+    def line(m):
+        head = f"{m.id}: [{m.role}] {m.text}" if m.text else f"{m.id}: [{m.role}] (no text)"
+        return head + (f' = "{m.value[:60]}"' if m.value else "")
+
+    return "\n".join(line(m) for m in marks)
 
 
 def mark_action(marks, mark_id, action: str = "click") -> dict:

@@ -14,3 +14,5 @@ easyocr>=1.7          # pulls torch; models must be pre-downloaded for intranet 
 
 # ---- dev ----
 pytest>=7.0
+# Week 2: local multimodal model (Ollama) through LangChain (FR-202)
+langchain-ollama>=1.0

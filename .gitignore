@@ -32,9 +32,12 @@ pytest.ini
 data/
 docs/WEEK1_PLAN.md
 docs/WEEK1_REPORT.md
+docs/WEEK2_PLAN.md
 scripts/action_checks.py
 scripts/integration_test.py
 scripts/explain_session.py
+scripts/vlm_check.py
+evals/
 scripts/archive/
 gui_agent/perception/ui_eval.py
 gui_agent/action/hover_check.py
@@ -42,3 +45,4 @@ gui_agent/action/type_check.py
 gui_agent/action/hotkey_check.py
 gui_agent/action/action_check.py
 gui_agent/action/sandbox_targets.py
+scripts/notepad_notice.py
