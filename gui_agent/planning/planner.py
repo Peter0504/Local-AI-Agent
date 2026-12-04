@@ -1,13 +1,20 @@
-"""Task decomposition (Week 2, task c / FR-203): one instruction -> 1-4 ordered GOAL STATES.
+"""Task decomposition (FR-203): one instruction -> ordered PARTS (Week 3; before: 1-4 goal states).
 
-Goal states ("记事本已打开并在最前面"), not actions ("点击开始菜单"): a state can be checked on the
-screen, and the step prompt shows only the current one, so a small model is never asked to plan
-and act in the same answer (idea from local-computer-use-agent). Text only: no screenshot needed,
-so it is fast.
+A part = ONE thing with a result the program can check, of a fixed type:
+    send_file   a local file into a chat          the program does it all (adapter.send_file) - checked
+    web_search  a web search                      the program opens the search page in a new tab - checked
+    generic     anything else                     the model, step by step; goal = the state when done
+Why parts instead of one flat list of goal states (measured, own tasks): "send a file, then search,
+then open 2 links" became 4 goal states - the "open links" part did not fit in, and a file send moved
+the plan over the search ("which state belongs to which part" was guessed from words). A part only ever
+moves itself on. Related parts are an ORDER (a generic "open the results" part after a web_search),
+not one part. One part per file and per chat: each is checked on its own.
+Text only: no screenshot needed, so it is fast.
 """
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from .parse import extract_json
 
@@ -30,60 +37,133 @@ def looks_conditional(task: str) -> bool:
     """Does the instruction only ask for a STATE ("send it if not sent yet")?"""
     return any(p.search(task or "") for p in _CONDITIONAL)
 
-PLAN_SCHEMA = {
+PART_TYPES = ("send_file", "web_search", "generic")
+PROGRAM_TYPES = ("send_file", "web_search")           # done by the program, no model step
+MAX_PARTS = 8
+
+
+@dataclass
+class Part:
+    type: str                 # one of PART_TYPES
+    goal: str                 # shown in the plan: the state when this part is done
+    app: str = ""             # the allowed app it happens in ("" = not known)
+    chat: str = ""            # send_file
+    file: str = ""            # send_file
+    again: bool = False       # send_file: send even if it is already in the chat
+    engine: str = ""          # web_search: google / bing / baidu ("" = the configured default)
+    query: str = ""           # web_search
+
+    @property
+    def by_program(self) -> bool:
+        return self.type in PROGRAM_TYPES
+
+    def label(self) -> str:
+        """One line for the console / log."""
+        if self.type == "send_file":
+            return f"[send_file] {self.file} -> {self.chat}" + (" (again)" if self.again else "") + "  - by the program"
+        if self.type == "web_search":
+            return f"[web_search] {self.engine or 'default'}: {self.query}  - by the program"
+        return self.goal + (f"  ({self.app})" if self.app else "")
+
+
+_FIELDS = ("type", "goal", "app", "chat", "file", "again", "engine", "query")
+PART_SCHEMA = {
     "type": "object",
-    # must_act FIRST: decided before the plan is written (written after, a "send it" plan biased it)
-    "properties": {"must_act": {"type": "boolean"},
-                   "subtasks": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4}},
-    "required": ["must_act", "subtasks"],
+    # must_act FIRST: decided before the parts are written (written after, a "send it" plan biased it)
+    "properties": {
+        "must_act": {"type": "boolean"},
+        "parts": {"type": "array", "minItems": 1, "maxItems": MAX_PARTS, "items": {
+            "type": "object",
+            "properties": {"type": {"type": "string", "enum": list(PART_TYPES)}, "goal": {"type": "string"},
+                           "app": {"type": "string"}, "chat": {"type": "string"}, "file": {"type": "string"},
+                           "again": {"type": "boolean"}, "engine": {"type": "string"}, "query": {"type": "string"}},
+            # every field always present: measured, a small model leaves optional fields out unpredictably
+            "required": list(_FIELDS)}}},
+    "required": ["must_act", "parts"],
 }
 
-# The example is a task unrelated to the test tasks (a model may copy an example), and in Chinese:
-# measured with a placeholder rule ("<app> is open and in front") the model wrote "<Chrome> is open
-# and in front", in English, for a Chinese task.
-PLAN_PROMPT = """Break this computer task into 1 to 4 ordered GOAL STATES that can be seen on the screen.
-- A goal state describes what the screen looks like when it is reached, not a click.
-- If an application is needed, the first state says that this application is open and in front.
-- The last state is the RESULT the user wants to see (results shown, file opened, message sent,
-  window closed) - never just "text typed". If that is already the first state, use only one.
-- No extra states (no settings, no checking, no closing) unless the task asks for them.
-- Use real application names and write in the SAME LANGUAGE as the task.
+# Examples: tasks unrelated to the test tasks (a model may copy an example), in Chinese; an app name
+# that is not a placeholder (measured: "<app>" was copied as "<Chrome>").
+PLAN_PROMPT = """Split this computer task into its PARTS, in order. A part is ONE thing whose result can be
+checked. Part types:
+- send_file: send a local file in a chat. chat = who, exactly as the task writes it; file = the file name,
+  with its extension when the task says the type ("周报的word文件" -> "周报.docx", "Guide SOP的pdf" ->
+  "Guide SOP.pdf"); again = true ONLY if the task says to send it even if it was sent before.
+- web_search: search the web. query = the words to search; engine = "google", "bing" or "baidu" if the
+  task names one, else "".
+- generic: anything else. goal = what the screen shows when this part is done (a state, not a click);
+  app = the application it happens in, one of: {apps} - or "".
+Rules:
+- One part per file and per chat: "把 a.pdf 发给 A 和 B" = two send_file parts.
+- Opening search results is a generic part right after the web_search (app ""): its goal says how many
+  results are open, e.g. "前两个搜索结果已在新标签页打开".
+- No extra parts (no settings, no checking, no closing) unless the task asks for them.
+- Fields a type does not use: "" (again: false). Write goal in the SAME LANGUAGE as the task.
 must_act: true  = the task asks to DO it now, even if the result already exists ("发一次", "再保存",
                   "send it now" - most tasks);
           false = the task only asks for a STATE; if it is already so, nothing must be done
                   ("如果还没…就…", "确保…", "make sure…", "if not already…").
-Applications that can be opened: {apps}
 
 Examples:
-task: 用画图画一个圆 -> {{"must_act": true, "subtasks": ["画图已打开并在最前面", "画布上有一个圆"]}}
-task: 在微信里给李四发 明天见 -> {{"must_act": true, "subtasks": ["微信已打开并显示与李四的聊天", "聊天记录里出现已发送的消息 明天见"]}}
-task: 如果桌面上还没有 周计划.txt 就新建一个 -> {{"must_act": false, "subtasks": ["桌面上有 周计划.txt"]}}
+task: 把 报价单.xlsx 发给李四，再用必应搜索 天气预报，打开第一个结果 -> {{"must_act": true, "parts": [
+ {{"type": "send_file", "goal": "报价单.xlsx 已发给 李四", "app": "", "chat": "李四", "file": "报价单.xlsx", "again": false, "engine": "", "query": ""}},
+ {{"type": "web_search", "goal": "天气预报 的搜索结果页已打开", "app": "", "chat": "", "file": "", "again": false, "engine": "bing", "query": "天气预报"}},
+ {{"type": "generic", "goal": "第一个搜索结果已在新标签页打开", "app": "", "chat": "", "file": "", "again": false, "engine": "", "query": ""}}]}}
+task: 用画图画一个圆 -> {{"must_act": true, "parts": [
+ {{"type": "generic", "goal": "画图的画布上有一个圆", "app": "画图", "chat": "", "file": "", "again": false, "engine": "", "query": ""}}]}}
 
 Task: {task}
 
-Reply with JSON only: {{"must_act": true, "subtasks": ["...", "..."]}}"""
+Reply with JSON only."""
 
 
-def plan_task_full(vlm, task: str, apps: list[str]) -> tuple[list[str], bool, str | None]:
-    """(subtasks, must_act, error). must_act: must the action happen in THIS run (True, the default)
-    or is an already-reached state enough (False)? "现在发一次X" vs "如果还没发过X就发" - same words,
-    opposite answers when X is already in the chat. On any failure: the task itself as one subtask,
-    must_act True (the safe reading: an old result never passes as new work); `error` says why."""
+def _part(obj) -> Part | None:
+    """One part from the model's reply; a program part without what it needs becomes generic."""
+    if not isinstance(obj, dict):
+        return None
+    get = lambda k: str(obj.get(k) or "").strip()                         # noqa: E731
+    kind = get("type").lower()
+    goal = get("goal")
+    p = Part(kind if kind in PART_TYPES else "generic", goal, app=get("app"), chat=get("chat"),
+             file=get("file"), again=obj.get("again") is True, engine=get("engine").lower(), query=get("query"))
+    if p.type == "send_file" and not (p.file and p.chat):
+        p.type = "generic"
+    if p.type == "web_search" and not p.query:
+        p.type = "generic"
+    if not p.goal:
+        p.goal = {"send_file": f"{p.file} 已发给 {p.chat}", "web_search": f"{p.query} 的搜索结果页已打开"}.get(p.type, "")
+    return p if p.goal else None
+
+
+def _expand(parts: list[Part]) -> list[Part]:
+    """One part per chat: "A、B" in one send_file -> one part each (each is checked on its own)."""
+    out = []
+    for p in parts:
+        chats = [c.strip() for c in re.split(r"[、，,;；]", p.chat) if c.strip()] if p.type == "send_file" else []
+        if len(chats) > 1:
+            out += [Part(**{**p.__dict__, "chat": c, "goal": f"{p.file} 已发给 {c}"}) for c in chats]
+        else:
+            out.append(p)
+    return out[:MAX_PARTS]
+
+
+def plan_parts(vlm, task: str, apps: list[str]) -> tuple[list[Part], bool, str | None]:
+    """(parts, must_act, error). must_act: must the action happen in THIS run (True, the default) or is
+    an already-reached state enough (False)? On any failure: the task itself as ONE generic part,
+    must_act True (the safe reading: an old result never passes as new work); `error` says why.
+    A reply in the older form {"subtasks": [goal states]} is read as generic parts."""
+    fallback = [Part("generic", task)]
     try:
-        r = vlm.ask(PLAN_PROMPT.format(task=task, apps=", ".join(apps) or "(none)"), schema=PLAN_SCHEMA)
+        r = vlm.ask(PLAN_PROMPT.format(task=task, apps=", ".join(apps) or "(none)"), schema=PART_SCHEMA)
     except Exception as e:  # noqa: BLE001  planning must never stop the agent
-        return [task], not looks_conditional(task), f"{type(e).__name__}: {e}"
+        return fallback, not looks_conditional(task), f"{type(e).__name__}: {e}"
     obj = extract_json(r.text)
-    subs = obj.get("subtasks") if isinstance(obj, dict) else None
-    if not isinstance(subs, list):
-        return [task], not looks_conditional(task), f"no subtasks in reply: {r.text.strip()[:120]!r}"
+    raw = obj.get("parts") if isinstance(obj, dict) else None
+    if raw is None and isinstance(obj, dict) and isinstance(obj.get("subtasks"), list):
+        raw = [{"type": "generic", "goal": s} for s in obj["subtasks"] if isinstance(s, str)]
+    if not isinstance(raw, list):
+        return fallback, not looks_conditional(task), f"no parts in reply: {r.text.strip()[:120]!r}"
     # a conditional phrasing decides (rule); otherwise the model - and only an explicit false = "state"
     must_act = False if looks_conditional(task) else obj.get("must_act") is not False
-    subs = [s.strip() for s in subs if isinstance(s, str) and s.strip()][:4]
-    return (subs, must_act, None) if subs else ([task], not looks_conditional(task), "empty plan")
-
-
-def plan_task(vlm, task: str, apps: list[str]) -> tuple[list[str], str | None]:
-    """(subtasks, error) - for callers that only need the plan."""
-    subs, _, err = plan_task_full(vlm, task, apps)
-    return subs, err
+    parts = _expand([p for p in (_part(x) for x in raw) if p])
+    return (parts, must_act, None) if parts else (fallback, not looks_conditional(task), "empty plan")

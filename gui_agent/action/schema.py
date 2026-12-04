@@ -9,6 +9,9 @@ The VLM will emit JSON like:
     {"action": "drag", "x": 100, "y": 100, "x2": 400, "y2": 300}
     {"action": "wait", "seconds": 1.0}
     {"action": "open_app", "app": "微信"}           # allow-listed apps only (config apps:)
+    {"action": "open_path", "text": "C:/.../a.txt"} # system channel: a checked document path or http(s) URL
+    {"action": "close_app", "app": "记事本"}        # system channel: close the app's windows normally
+    {"action": "attach_path", "text": "C:/.../a.pdf"}  # system channel: file onto the clipboard + Ctrl+V
     {"action": "done"}
 
 Coordinates are screenshot pixels (see perception/types.py).
@@ -21,7 +24,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 POINT_ACTIONS = {"click", "double_click", "right_click", "move"}
-ALL_ACTIONS = POINT_ACTIONS | {"drag", "scroll", "type", "key", "hotkey", "wait", "open_app", "done"}
+ALL_ACTIONS = POINT_ACTIONS | {"drag", "scroll", "type", "key", "hotkey", "wait", "open_app", "done",
+                               "open_path", "close_app", "attach_path"}
 
 
 class ActionValidationError(ValueError):
@@ -86,9 +90,13 @@ class Action:
             if not self.keys or not all(isinstance(k, str) for k in self.keys):
                 raise ActionValidationError("hotkey: 'keys' must be a list of key names")
             self.keys = [k.lower() for k in self.keys]
-        elif self.action == "open_app":
+        elif self.action in ("open_app", "close_app"):
             if not isinstance(self.app, str) or not self.app.strip():
-                raise ActionValidationError("open_app: 'app' must be a non-empty app name")
+                raise ActionValidationError(f"{self.action}: 'app' must be a non-empty app name")
+        elif self.action in ("open_path", "attach_path"):
+            if not isinstance(self.text, str) or not self.text.strip():
+                raise ActionValidationError(f"{self.action}: 'text' must be a file path" +
+                                            (" or URL" if self.action == "open_path" else ""))
         elif self.action == "wait":
             num(self.seconds, "seconds")
             if not 0 <= self.seconds <= 30:

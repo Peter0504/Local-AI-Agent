@@ -14,10 +14,12 @@ Week 2 adds an app allow-list per task and user confirmation for risky steps.
 """
 from __future__ import annotations
 
+import ntpath
 import re
 import unicodedata
 
 from .schema import Action
+from .system import EXECUTABLE_EXTENSIONS
 
 # pyautogui key names -> one canonical name, so aliases can't bypass the hotkey list
 KEY_ALIASES = {
@@ -85,6 +87,20 @@ class SafetyGuard:
 
     def check(self, action: Action) -> None:
         """Raise SafetyViolation if the action must not run."""
+        if action.action == "open_path":            # system channel: documents and web pages only
+            target = action.text.strip()
+            low = target.lower()
+            if "://" in low and not low.startswith(("http://", "https://")):
+                raise SafetyViolation(f"open_path: only http(s) addresses, not {target.split(':', 1)[0]!r}")
+            if "://" not in low:
+                ext = ntpath.splitext(low)[1]
+                if ext in EXECUTABLE_EXTENSIONS or not ext:
+                    raise SafetyViolation(f"open_path: {ext or 'no extension'} is not a document - never opened")
+        if action.action == "attach_path":          # a FILE that leaves the machine: documents only
+            target = action.text.strip()
+            ext = ntpath.splitext(target.lower())[1]
+            if "://" in target or ext in EXECUTABLE_EXTENSIONS or not ext:
+                raise SafetyViolation(f"attach_path: {ext or 'no extension'} - only documents are sent")
         if action.action == "hotkey":
             ks = canonical_keys(action.keys)
             for bad in BLOCKED_HOTKEYS:

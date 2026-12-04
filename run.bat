@@ -12,6 +12,7 @@ rem   run check action-check           clicks / drags / wheel verified (FR-101)
 rem   run integration [--repeat 3]     perception <-> action integration test
 rem   run vlm-check --app Notepad      local model: does it point at the right control?
 rem   run agent open Notepad and type hello   the agent: any natural-language task (really acts)
+rem   run agent                        interactive: type tasks one after another, say if each worked
 rem   run eval [--repeat 3]            agent evaluation: evals/tasks.yaml, ground truth, history
 rem   run explain runs\session_...    what each step saw / clicked (scripts\explain_session.py)
 rem   run cli som --app Notepad       numbered marks the model will see (Set-of-Marks)

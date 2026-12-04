@@ -2,15 +2,18 @@
 
     agent = build_agent(cfg)
     result = agent.run("打开记事本，输入你好，然后保存")
-    result.status   # done | needs_user | max_steps | stuck | model_errors | model_unreachable |
+    result.status   # done | needs_user | max_steps | no_progress | stuck | model_errors | model_unreachable |
                     #   action_errors | user_stopped
 
 One perception per step: the effect of step N is checked at the start of step N+1 with that step's
 fresh perception (text typed now visible? window changed? anything changed?), written into the
 history, and the model sees it as "result" - feedback without a second screenshot or model call.
 
-Progress through the plan is explicit: the model answers `subtask_done` when the CURRENT subtask is
-visible on the screen, and only then gets the next one (never advanced before an action ran).
+The plan is a list of PARTS (planning/planner.py), worked through in order; a part only ever moves
+ITSELF on. Program parts (send_file, web_search) are done by the program and checked on the screen -
+no model step. A generic part is done by the model step by step; it moves on when the model answers
+`subtask_done` (checked: the part's app must be in front) or when the program confirms its result (a
+message it sent, the app it opened). "done" in the middle of the plan only ends the current part.
 
 Stops: the model says done / needs the user; max_steps; going in circles (the same action 3x with
 no visible change, or the same action with the same result 3x within 8 steps = stuck); 3 invalid replies in a row; 3 failed actions in a row; the user (mouse into a screen
@@ -28,11 +31,12 @@ from PIL import Image
 
 from .action.schema import ActionResult
 from .adapters import build_adapters, for_process
+from .adapters.base import is_send
 from .action.verify import change_ratio
 from .perception.types import PerceptionResult, ScreenInfo
-from .planning.planner import plan_task_full
+from .planning.planner import Part, plan_parts
 from .planning.prompt import CLICKS, StepLog, build_step_prompt
-from .planning.validate import Decision, retry_note, validate_reply
+from .planning.validate import Decision, _resolve_app, resolve_attach, retry_note, validate_reply, which_file_question
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +52,8 @@ class AgentResult:
     seconds: float = 0.0
     history: list[StepLog] = field(default_factory=list)
     session_dir: str | None = None
+    choices: list[str] = field(default_factory=list)   # needs_user with a fixed list of answers (files)
+    parts: list = field(default_factory=list)          # the plan's parts (planner.Part); plan = their goals
 
     @property
     def ok(self) -> bool:
@@ -62,6 +68,7 @@ class _Pending:
     decision: Decision
     before: object                  # PerceptionResult the action was decided on
     results: list = field(default_factory=list)
+    sent_text: str | None = None    # a chat send: the message it should have sent (verify_send)
 
 
 def describe(d: Decision) -> str:
@@ -78,6 +85,8 @@ def describe(d: Decision) -> str:
         return "hotkey " + ("+".join(a.get("keys", [])) or a.get("key", ""))
     if d.kind == "open_app":
         return f"open_app {a.get('app')}"
+    if d.kind in ("open_file", "open_url", "close_app", "attach_file"):    # system channel
+        return f"{d.kind} {d.target!r}"
     if d.kind == "scroll":
         return f"scroll {'up' if a.get('amount', 0) > 0 else 'down'}"
     return d.kind
@@ -95,6 +104,86 @@ def page_address(p) -> str | None:
         if e.control_type == "EditControl" and v and e.bbox.y2 <= 0.25 * h and _URLISH.match(v):
             return v
     return None
+
+
+_SEARCH_PAGE = re.compile(r"(google\.[a-z.]+/search|bing\.com/search|baidu\.com/s\b|search\.yahoo\.com/search|"
+                          r"duckduckgo\.com/\?)", re.I)
+_NEW_TAB = re.compile(r"^(chrome|edge)://newtab|^about:blank", re.I)
+
+
+def address_bar(p):
+    """The browser's address bar element (UIA edit box in the top quarter) and its content, or None."""
+    h = p.image.height
+    for e in p.ui_elements:
+        if e.control_type != "EditControl" or e.bbox.y2 > 0.25 * h:
+            continue
+        v = (e.value or "").strip()
+        name = (e.name or "").lower()
+        if (v and _URLISH.match(v)) or "address" in name or "地址" in name:
+            return e
+    return None
+
+
+def browser_adjust(d: Decision, p) -> str | None:
+    """Rewrite a browser step so the user's pages stay as they are (the user's rule):
+    - the address bar of a page that is open (not a new tab): a NEW tab first (ctrl+t - it has the
+      cursor in its address bar), never typing over the open page. Measured: the model clicked the
+      address bar of the user's ChatGPT page and searched there - the page was gone.
+    - a result link on a search results page: middle click = opened in a new background tab, the
+      results page stays. Measured: "打开头两个链接" - link 1 opened in the same tab, link 2 was
+      clicked on the stale screen, then Back, then link 1 again; the 2nd link never opened.
+    Returns a note for the step log, or None (unchanged)."""
+    if not d.ok or not d.point or d.kind not in ("click", "type", "fill"):
+        return None
+    bar = address_bar(p)
+    if bar is None:
+        return None
+    page = (bar.value or "").strip()
+    x, y = d.point
+    b = bar.bbox
+    if b.x1 <= x <= b.x2 and b.y1 <= y <= b.y2:
+        if not page or _NEW_TAB.match(page):
+            return None
+        typed = [a for a in d.actions if a.get("action") == "type"]
+        d.actions = [{"action": "hotkey", "keys": ["ctrl", "t"]}] + typed
+        return "in a NEW tab (ctrl+t) - the page that was open stays"
+    if d.kind == "click" and _SEARCH_PAGE.search(page) and (d.under or "").startswith("[Hyperlink]"):
+        d.actions = [{**d.actions[0], "button": "middle"}]
+        return "opened in a NEW background tab (middle click) - this results page stays in front"
+    return None
+
+
+_OPEN_WORDS = re.compile(r"已经|已|打开|启动|运行|并且|并|且|在|最前面|最前|前台|前面|显示|窗口|浏览器|"
+                         r"\b(is|are|open|opened|and|in|the|front|window|browser|running|shown)\b", re.I)
+
+
+def only_open(subtask: str, names: list[str]) -> bool:
+    """Is this subtask ONLY "<app> is open and in front" (e.g. "Chrome 浏览器已打开并在最前面")? Then an
+    open_app of that app, verified on the screen, reaches it. Measured: the model never said
+    subtask_done for it - 8 steps on it, NO_PROGRESS."""
+    s = subtask or ""
+    if not any(n.lower() in s.lower() for n in names if n):
+        return False
+    for n in sorted((n for n in names if n), key=len, reverse=True):
+        s = re.sub(re.escape(n), "", s, flags=re.I)
+    s = _OPEN_WORDS.sub("", s)
+    return not re.sub(r"[\W_]", "", s)
+
+
+def app_in_front(names: list[str], window: dict | None) -> bool:
+    front = f"{(window or {}).get('title', '')} {(window or {}).get('process', '')}".lower()
+    return any(x and x.lower() in front for x in names)
+
+
+def wrong_app_problem(app: str, names: list[str], window: dict | None) -> str | None:
+    """"done" for a part that happens in `app` while another window is in front: nothing on that
+    screenshot can show it. Measured: on "搜索栏中输入了…并显示了搜索结果列表" (Chrome) the model looked
+    at WeChat and said "the search results are already visible" - DONE, no search had happened."""
+    if not app or app_in_front(names, window):
+        return None
+    return (f"this part of the task is in {app}, but the screenshot shows "
+            f"{(window or {}).get('title') or 'no window'!r} - nothing here shows it is done. Bring "
+            f"{app} to the front (open_app) and do it")
 
 
 def _occurrences(texts: list[str], s: str) -> int:
@@ -238,6 +327,43 @@ def typed_key(text: str) -> str:
 _QUOTED = re.compile(r'[“"「]([^”"」]{2,})[”"」]')
 
 
+def send_text(d, adapter, p, typed_last, attached=None) -> str | None:
+    """The message this action would SEND in a chat app (None = not a send, or no chat adapter):
+    the text typed with "\n" in this action, else the file attached last if its name is in the message
+    box (the box shows "name + size": the NAME is what the conversation shows after sending), else what
+    is in the message box, else the text typed last."""
+    if not hasattr(adapter, "sent_messages") or not is_send(d):
+        return None
+    typed = next((a["text"] for a in d.actions if a.get("action") == "type" and a.get("text", "").endswith("\n")), "")
+    box = adapter.input_box_text(p)
+    if not typed.strip() and attached and any("".join(attached.split()) in "".join(t.split()) for t in box):
+        return attached
+    return typed.strip() or " ".join(box).strip() or typed_last or None
+
+
+def verify_send(adapter, before, after, text) -> tuple[str | None, str | None]:
+    """After a send in a chat app: (result line, chat) - chat only when the send is CONFIRMED.
+    Confirmed = the same chat is still open, the text is no longer in the message box, and it is a new
+    message in the conversation or it was in the box before. Measured: Enter sent "今晚要交paper"; the
+    result only said "new on screen: '18:17'" - the model pressed Enter / 发送 4 more times, switched
+    apps and later typed and sent the message AGAIN."""
+    if not text or not hasattr(adapter, "sent_messages"):
+        return None, None
+    if ((after.window or {}).get("process") or "").lower() != ((before.window or {}).get("process") or "").lower():
+        return None, None
+    chat = "".join(adapter.chat_title(after))
+    if not chat or chat != "".join(adapter.chat_title(before)):
+        return None, None
+    conv0, box0 = adapter.sent_messages(before, text)
+    conv1, box1 = adapter.sent_messages(after, text)
+    if box1:
+        return f"NOT sent: {text!r} is still in the message box", None
+    if conv1 > conv0 or box0:
+        return (f"SENT: {text!r} is now a message in the chat {chat!r} (checked by the program) - this part "
+                f"of the task is done, do not send it again"), chat
+    return None, None
+
+
 def claim_problem(p, typed_last: str | None, task: str = "", must_act: bool = True) -> str | None:
     """Before accepting "the task is done":
     - the text this run typed last must be on the screen (measured: a WeChat message typed into a
@@ -255,6 +381,10 @@ def claim_problem(p, typed_last: str | None, task: str = "", must_act: bool = Tr
     return None
 
 
+def _nospace(s: str) -> str:
+    return "".join((s or "").split()).lower()
+
+
 def no_window_perception() -> PerceptionResult:
     """When no allow-listed app window is open: an empty screen (no marks), so the model's only
     sensible move is open_app - instead of capturing other apps the agent must not touch."""
@@ -263,18 +393,26 @@ def no_window_perception() -> PerceptionResult:
 
 class Agent:
     def __init__(self, vlm, perceive, execute, focus, windows, apps, app_names, guard=None, coords="norm1000",
-                 max_steps=15, max_marks=120, max_side=1280, settle=0.6, change_threshold=0.002,
-                 session=None, sleep=time.sleep, out=print, folders=None, adapters=None):
+                 max_steps=15, max_marks=120, max_side=1280, settle=0.6, change_threshold=0.002, steps_per_subtask=None,
+                 session=None, sleep=time.sleep, out=print, folders=None, adapters=None, system=None):
         """perceive(prefix, region) -> PerceptionResult; execute(action_dict, perception) -> ActionResult;
         focus() -> capture region of the window to work on (with hwnd) or None; windows() -> open windows.
         Injected so the whole loop runs in tests without a screen, Ollama or a mouse."""
         self.vlm, self.perceive, self.execute, self.focus, self.windows = vlm, perceive, execute, focus, windows
         self.apps, self.app_names, self.guard, self.coords = apps, app_names, guard, coords
         self.max_steps, self.max_marks, self.max_side = max_steps, max_marks, max_side
+        # steps ONE subtask may take; the count starts again whenever the plan moves on. None = no
+        # per-subtask limit (only max_steps). Measured: a 2-part task needed 9 steps without a wasted one,
+        # so a flat 15 for the whole task cuts longer tasks off, while a loop on one subtask ran all 15.
+        self.steps_per_subtask = steps_per_subtask
         self.settle, self.change_threshold = settle, change_threshold
         self.session, self.sleep, self.out = session, sleep, out
         self.folders = folders or {}                  # known folders (Desktop ...) shown to the model
         self.adapters = adapters or {}                # process -> its Application Adapter (adapters/)
+        self.system = system                          # system channel limits (validate_reply), None = off
+        self.done: list[dict] = []                    # this run: what the PROGRAM confirmed (sent messages)
+        self._attached: str | None = None             # file name of the last attach_file (its send = that name)
+        self.parts: list[Part] = []                   # the current run's plan
 
     def _log(self, kind, **data):
         if self.session:
@@ -288,7 +426,10 @@ class Agent:
         adapter = for_process(self.adapters, (p.window or {}).get("process"))   # the app in front
         sp = build_step_prompt(task, plan, current, p, self.app_names, self.windows(), history,
                                max_marks=self.max_marks, max_side=self.max_side, address=page_address(p),
-                               must_act=must_act, folders=self.folders, hints=adapter.hints(p))
+                               must_act=must_act, folders=self.folders, hints=adapter.hints(p),
+                               context=adapter.context(p),
+                               done=[x.get("line") or f"sent {x['text']!r} in the chat {x['chat']!r} (step {x['step']})"
+                                     for x in self.done])
         replies, user, d = [], sp.user, None
         for attempt in (1, 2):
             t0 = time.perf_counter()
@@ -299,11 +440,17 @@ class Agent:
                 text = ""
                 d = Decision(ok=False, error=f"model call failed: {type(e).__name__}: {e}")
             else:
-                d = validate_reply(text, sp.marks, p, self.apps, self.guard, self.coords)
+                d = validate_reply(text, sp.marks, p, self.apps, self.guard, self.coords, self.system)
                 final = d.terminal == "done" or (d.terminal == "subtask_done" and current >= len(plan) - 1)
                 problem = claim_problem(p, typed_last, task, must_act) if d.ok and final else None
                 problem = problem or (document_problem(task, d, p, sp.marks) if d.ok else None)
+                problem = problem or (self._file_again(d) if d.ok else None)
+                part = self.parts[current] if current < len(self.parts) else None
+                problem = problem or (wrong_app_problem(part.app, self._app_words(part.app), p.window)
+                                      if d.ok and part and d.terminal in ("done", "subtask_done") else None)
+                d.note = (browser_adjust(d, p) or "") if d.ok and not problem else ""   # the user's pages stay
                 refused = adapter.check(d, p) if d.ok and not problem else None    # layer 2 (app)
+                refused = refused or (self._resend(d, adapter, p, typed_last) if d.ok and not problem else None)
                 if refused:
                     problem, d.blocked = refused, True
                 # recorded only after a click meant for TYPING opened a window - so clicks on it are
@@ -321,23 +468,48 @@ class Agent:
             user = sp.user + retry_note(d)
         return d, sp, replies
 
-    def run(self, task: str) -> AgentResult:
+    def run(self, task: str, chosen_files: list[str] | None = None) -> AgentResult:
+        """chosen_files: files the user picked after "several files match - which one?" (the run is
+        started again with them; attach_file of that name then takes the chosen one)."""
+        if self.system is not None:            # always set: a choice never carries over to the NEXT task
+            self.system = {**self.system, "chosen": list(chosen_files or [])}
+        return self._run(task)
+
+    def _run(self, task: str) -> AgentResult:
         t_start = time.perf_counter()
         res = AgentResult("running", task=task, session_dir=getattr(self.session, "dir", None))
-        res.plan, res.must_act, err = plan_task_full(self.vlm, task, self.app_names)
+        parts, res.must_act, err = plan_parts(self.vlm, task, self.app_names)
+        self.parts = res.parts = self._settle(parts)
+        res.plan = [x.goal for x in parts]
         self.out("plan (" + ("do it now" if res.must_act else "make sure - already done counts") + "):"
                  + (f"  (planner fallback: {err})" if err else ""))
-        for i, s in enumerate(res.plan, 1):
-            self.out(f"  {i}. {s}")
-        self._log("agent_start", task=task, plan=res.plan, must_act=res.must_act, plan_error=err)
+        for i, x in enumerate(parts, 1):
+            self.out(f"  {i}. {x.label()}")
+        self._log("agent_start", task=task, plan=res.plan, parts=[x.__dict__ for x in parts],
+                  must_act=res.must_act, plan_error=err)
         if err and self._unreachable():
             return self._end(res, t_start, "model_unreachable", self._unreachable())
+        wx = self._wechat()
+        for adapter in {id(a): a for a in self.adapters.values()}.values():
+            why = getattr(adapter, "out_of_scope", lambda *_: None)(task, res.plan)
+            for x in parts:
+                if not why and x.type == "send_file":
+                    why = wx.chat_problem(x.chat) if wx else "sending a file needs WeChat (config apps.<name>.adapter: wechat)"
+            if why:
+                self.out(f"NOT STARTED: {why}")
+                return self._end(res, t_start, "needs_user", why)
         current, pending = 0, None
+        self.done, self._attached = [], None
         refusals = failures = 0
         typed_last, not_fields = None, {}
         try:
+            subtask_start = 1                             # first step of the current subtask
             for n in range(1, self.max_steps + 1):
                 res.steps = n
+                if self.steps_per_subtask and n - subtask_start >= self.steps_per_subtask:
+                    res.status, res.message = "no_progress", (
+                        f"subtask {current + 1} ({res.plan[current]}) not reached after {self.steps_per_subtask} steps")
+                    break
                 t0 = time.perf_counter()
                 p = self.perceive(f"agent_{n:02d}", self.focus())
                 t_perceive = time.perf_counter() - t0
@@ -345,9 +517,25 @@ class Agent:
                 self._log("agent_perceived", n=n, image=p.image_path, ui_stats=p.ui_stats,
                           ocr_items=len(p.ocr_items), perceive_s=round(t_perceive, 2))
                 if pending is not None:                                       # effect of the previous step
-                    result = observe(pending, p, self.change_threshold)
+                    result, chat = observe(pending, p, self.change_threshold), None
+                    if pending.sent_text and not result.startswith(("FAILED", "BLOCKED")):
+                        adapter = for_process(self.adapters, (pending.before.window or {}).get("process"))
+                        line, chat = verify_send(adapter, pending.before, p, pending.sent_text)
+                        result = line or result
                     res.history.append(StepLog(pending.desc, pending.expected, result))
                     self.out(f"         -> {result}")
+                    d0 = pending.decision
+                    if (d0.kind == "open_app" and result.startswith("OK:") and current < len(res.plan) - 1
+                            and only_open(res.plan[current], self._app_words(d0.actions[0].get("app")))):
+                        current, subtask_start = current + 1, n          # reached: the program saw it
+                        res.history.append(StepLog("subtask_done", "", f"the program saw the app open and in front "
+                                                                       f"- now on subtask {current + 1}: {res.plan[current]}"))
+                        self.out(f"         -> {res.history[-1].result}")
+                    if chat:                          # confirmed send: remembered, plan moves on
+                        before_sent = current
+                        current = self._sent(res, current, pending.sent_text, chat, n - 1)
+                        subtask_start = n if current != before_sent else subtask_start
+                        typed_last = None             # delivered: "done" need not find it on this screen
                     failures = failures + 1 if result.startswith(("FAILED", "BLOCKED")) else 0
                     pending = None
                     if failures >= 3:
@@ -358,9 +546,18 @@ class Agent:
                         res.status, res.message = "stuck", f"the same step 3 times without progress: {repeated}"
                         break
 
+                if self.parts[current].by_program:        # the program does this part - no model step
+                    self.out(f"step {n:>2} [{current + 1}/{len(res.plan)}] (program) {self.parts[current].label()}")
+                    current, stop = self._program_part(res, task, p, n, current)
+                    if stop:
+                        break
+                    subtask_start, typed_last = n + 1, None
+                    continue
+
                 t1 = time.perf_counter()
                 d, sp, replies = self._decide(task, res.plan, current, p, res.history, res.must_act,
                                               typed_last, not_fields)
+                adapter_now = for_process(self.adapters, (p.window or {}).get("process"))
                 t_model = time.perf_counter() - t1
                 if self.session:                                              # what the model really saw
                     sp.image.save(f"{self.session.dir}/step_{n:02d}_marks.png")
@@ -380,11 +577,17 @@ class Agent:
                         break
                     continue
                 refusals = 0
-                self.out(f"{head} {describe(d)}   | {d.thought}")
+                if getattr(d, "note", ""):
+                    self.out(f"{head} {describe(d)} ({d.note})   | {d.thought}")
+                else:
+                    self.out(f"{head} {describe(d)}   | {d.thought}")
 
+                if d.terminal == "done" and current < len(res.plan) - 1:
+                    d.terminal = "subtask_done"           # later parts are still to do (a program part too)
                 if d.terminal == "subtask_done":
                     if current < len(res.plan) - 1:
                         current += 1
+                        subtask_start = n + 1                 # a new subtask: a new step budget
                         res.history.append(StepLog("subtask_done", "", f"now on subtask {current + 1}: {res.plan[current]}"))
                         continue
                     d.terminal = "done"                                       # the last one = the whole task
@@ -392,8 +595,19 @@ class Agent:
                     res.status, res.message = "done", d.message
                     break
                 if d.terminal == "ask_user":
-                    res.status, res.message = "needs_user", d.message
+                    res.status, res.message, res.choices = "needs_user", d.message, list(d.choices)
                     break
+                if d.kind == "attach_file" and self._wechat() is not None:
+                    # the whole send by the program (WeChat to the front, the chat, paste, Enter, checks) -
+                    # never a paste into whatever window is in front (measured: into Chrome, twice)
+                    before_file = current
+                    current, stop = self._model_file(res, task, d.target, p, n, current)
+                    if stop:
+                        break
+                    if current != before_file:
+                        subtask_start = n + 1
+                    typed_last = None
+                    continue
 
                 if d.kind in ("type", "fill"):
                     typed_last = typed_key(next((a["text"] for a in d.actions if a.get("action") == "type"), "")) or None
@@ -418,13 +632,212 @@ class Agent:
                 if any("FailSafe" in (r.error or "") for r in results):
                     res.status, res.message = "user_stopped", "mouse moved into a screen corner (fail-safe)"
                     break
-                pending = _Pending(describe(d), d.expected, d, p, results)
+                if d.kind == "attach_file" and d.target and all(r.success for r in results):
+                    self._attached = ntpath.basename(d.target)
+                pending = _Pending(describe(d) + (f" ({d.note})" if getattr(d, "note", "") else ""), d.expected, d, p, results,
+                                   sent_text=send_text(d, adapter_now, p, typed_last, self._attached))
                 self.sleep(self.settle)
             else:
                 res.status, res.message = "max_steps", f"not finished after {self.max_steps} steps"
         except KeyboardInterrupt:
             res.status, res.message = "user_stopped", "Ctrl+C"
         return self._end(res, t_start, res.status, res.message)
+
+    def _file_again(self, d) -> str | None:
+        """attach_file of a file THIS run already sent: refused. "再发一次" means once more than before
+        the task, not once more per step. Measured: sent by the program at step 1, the model sent it
+        again at step 2 ("the task requires sending it again")."""
+        if d.kind != "attach_file" or d.terminal:
+            return None
+        name = ntpath.basename(d.target or "").lower()
+        prev = next((x for x in self.done if x["kind"] == "sent" and x["text"].lower() == name), None)
+        if prev:
+            return (f"refused: {prev['text']!r} was already sent in this run at step {prev['step']} (checked by the "
+                    f"program) - the task's \"send it again\" is done. Continue with the next part of the task")
+        return None
+
+    def _app_words(self, app: str | None) -> list[str]:
+        """An allowed app's name and aliases."""
+        return next(([n, *aliases] for n, aliases in self.apps if n == app), [app or ""])
+
+    # ------------------------------------------------------------------ sending a file in WeChat
+    def _wechat(self):
+        """The WeChat adapter (it can read chats and file cards), or None if WeChat is not configured."""
+        return next((a for a in self.adapters.values() if hasattr(a, "file_count")), None)
+
+    def _look(self, n: int, tag: str):
+        self.sleep(self.settle)
+        return self.perceive(f"agent_{n:02d}{tag}", self.focus())
+
+    def _settle(self, parts: list[Part]) -> list[Part]:
+        """The app of every part, as an allowed app name (or ""): the one the model gave, else the one
+        its goal names; a send_file happens in the chat app."""
+        wx = self._wechat()
+        for x in parts:
+            app = _resolve_app(x.app, self.apps) if x.app else None
+            if not app and x.type == "send_file" and wx:
+                app = next((a for a in (_resolve_app(c, self.apps) for c in wx.app_names()) if a), None)
+            if not app and x.type == "generic":
+                app = next((n for n, aliases in self.apps
+                            if any(w and w.lower() in x.goal.lower() for w in [n, *aliases])), None)
+            x.app = app or ""
+        return parts
+
+    def _next_part(self, res, current, why) -> tuple[int, bool]:
+        """The current part is done: the next one, or - after the last - the whole task."""
+        if current >= len(res.plan) - 1:
+            res.status, res.message = "done", why
+            return current, True
+        current += 1
+        res.history.append(StepLog("subtask_done", "", f"{why} - now on subtask {current + 1}: {res.plan[current]}"))
+        self.out(f"         -> now on part {current + 1}: {res.plan[current]}")
+        return current, False
+
+    def _program_part(self, res, task, p, n, current) -> tuple[int, bool]:
+        """Run a program part. Done -> the next part; a question (which file?) or a failure STOPS the
+        run with the reason (the model never improvises it)."""
+        part = self.parts[current]
+        if part.type == "send_file":
+            wx = self._wechat()
+            again = part.again or bool(wx and wx.resend_asked(task))
+            kind, msg, choices, name = self._file(res, task, part.file, p, n, part.chat, again)
+            if kind == "ask":
+                res.status, res.message, res.choices = "needs_user", msg, list(choices)
+                return current, True
+            if kind == "failed":
+                res.status, res.message = "send_failed", msg
+                return current, True
+            return self._next_part(res, current, "the program confirmed the file")
+        kind, msg, app = self._web_search(part, p, n)
+        res.history.append(StepLog(f"web_search {part.query!r} (by the program)", "", msg))
+        self.out(f"         -> {msg}")
+        if kind == "failed":
+            res.status, res.message = "search_failed", msg
+            return current, True
+        part.app = app
+        self.done.append({"kind": "search", "text": part.query, "chat": "", "step": n,
+                          "line": f"searched for {part.query!r} - its results page is open in a new tab (step {n})"})
+        if current + 1 < len(self.parts) and self.parts[current + 1].type == "generic" and not self.parts[current + 1].app:
+            self.parts[current + 1].app = app      # "open the results" happens in that browser
+        return self._next_part(res, current, "the program confirmed the search")
+
+    def _model_file(self, res, task, target, p, n, current) -> tuple[int, bool]:
+        """attach_file answered by the model inside a generic part: the same checked send; the part
+        moves on only if its goal is about this file (its own result)."""
+        chat = self._wechat().chat_for(task)
+        kind, msg, choices, name = self._file(res, task, target, p, n, chat, self._wechat().resend_asked(task))
+        if kind == "ask":
+            res.status, res.message, res.choices = "needs_user", msg, list(choices)
+            return current, True
+        if kind == "failed":
+            res.status, res.message = "send_failed", msg
+            return current, True
+        goal = _nospace(res.plan[current])
+        if _nospace(name) in goal or _nospace(name.rsplit(".", 1)[0]) in goal:
+            return self._next_part(res, current, "the program confirmed the file")
+        return current, False
+
+    def _file(self, res, task, target, p, n, chat, again):
+        """Send one file (adapter.send_file) and record it. -> (kind, message, choices, name)."""
+        kind, msg, choices, name, chat = self._send_file(task, target, p, n, chat, again)
+        self._log("file_send", n=n, target=target, outcome=kind, message=msg, name=name, chat=chat)
+        res.history.append(StepLog(f"send_file {name or target!r} (by the program)", "", msg))
+        self.out(f"         -> {msg}")
+        if kind in ("sent", "already"):
+            line = (f"sent the file {name!r} in the chat {chat!r} (step {n})" if kind == "sent" else
+                    f"the file {name!r} was already in the chat {chat!r} - not sent again (step {n})")
+            self.done.append({"kind": "sent", "text": name, "chat": chat, "step": n, "line": line})
+        return kind, msg, choices, name
+
+    SEARCH_URLS = {"google": "https://www.google.com/search?q={q}", "bing": "https://www.bing.com/search?q={q}",
+                   "baidu": "https://www.baidu.com/s?wd={q}"}
+
+    def _web_search(self, part: Part, p, n) -> tuple[str, str, str]:
+        """The search page opened as a web address (a NEW tab of the default browser - the user's pages
+        stay; no address bar, no search box, no default engine: measured, the address bar searched with
+        Yahoo, a click on a suggestion changed the words). Checked: a window of an allowed app comes to
+        the front showing the query (title) or the search address. -> (done | failed, message, app)."""
+        from urllib.parse import quote_plus
+
+        engine = part.engine if part.engine in self.SEARCH_URLS else (self.system or {}).get("search_engine", "google")
+        url = self.SEARCH_URLS.get(engine, self.SEARCH_URLS["google"]).format(q=quote_plus(part.query))
+        r = self.execute({"action": "open_path", "text": url}, p)
+        if not r.success:
+            if "FailSafe" in (r.error or ""):
+                raise KeyboardInterrupt
+            return "failed", f"NOT searched: could not open the search page - {r.error}", ""
+        host = url.split("/")[2].replace("www.", "")
+        q = p
+        for i in range(4):
+            self.sleep(1.0)
+            q = self._look(n, f"s{i}")
+            title, addr = (q.window or {}).get("title", ""), (page_address(q) or "").lower()
+            if _nospace(part.query) in _nospace(title) or (host in addr and ("q=" in addr or "wd=" in addr)):
+                app = next((nm for nm, aliases in self.apps if app_in_front([nm, *aliases], q.window)), "")
+                return "done", (f"SEARCHED: {engine} for {part.query!r} - the results page is open in a NEW tab "
+                                f"(checked by the program)"), app
+        return "failed", (f"NOT searched: opened the {engine} search for {part.query!r}, but no results page came "
+                          f"to the front (window {(q.window or {}).get('title')!r})"), ""
+
+    def _send_file(self, task, target, p, n, chat=None, again=False):
+        """Which chat, which file (the user chooses between several), then the chat adapter sends it
+        (adapter.send_file: every step checked on the screen). -> (kind, message, choices, name, chat),
+        kind one of sent / already / ask / failed."""
+        wx = self._wechat()
+        chat = chat or wx.chat_for(task)
+        if not chat:
+            return "failed", (f"which chat? the task names none of the allowed chats "
+                              f"({' / '.join(wx.send_to) or 'config apps.微信.send_to is empty'})"), [], None, None
+        from .action.system import file_variants
+
+        for name in file_variants(target, (self.system or {}).get("attach_extensions", [])):
+            path, why, cands = resolve_attach(name, self.system or {})
+            if path or cands:
+                target = name
+                break
+        if cands:
+            return "ask", which_file_question(target, cands), cands, None, chat
+        if why:
+            return "failed", f"NOT sent: {why}", [], None, chat
+        name = ntpath.basename(path)
+
+        def act(a, q):
+            r = self.execute(a, q)
+            if not r.success and "FailSafe" in (r.error or ""):
+                raise KeyboardInterrupt
+            return r
+
+        app = next((a for a in (_resolve_app(c, self.apps) for c in wx.app_names()) if a), None)
+        if app is None:
+            return "failed", "NOT sent: the chat app is not among the allowed apps", [], name, chat
+        kind, msg = wx.send_file(path, chat, again, app, p, act, lambda tag: self._look(n, tag),
+                                 lambda line: self.out(f"         -> {line}"))
+        return kind, msg, [], name, chat
+
+    def _resend(self, d, adapter, p, typed_last) -> str | None:
+        """Refuse sending a message this run already sent to this chat (confirmed): "send X" means once.
+        Measured: '今晚要交paper' sent at step 3 and typed + sent again at step 13."""
+        text = send_text(d, adapter, p, typed_last, self._attached)
+        if not text:
+            return None
+        chat, key = "".join(adapter.chat_title(p)), "".join(text.split())
+        prev = next((x for x in self.done if x["kind"] == "sent" and "".join(x["text"].split()) == key
+                     and x["chat"] == chat), None)
+        if prev:
+            return (f"refused: {text!r} was already sent in the chat {chat!r} at step {prev['step']} (checked by the "
+                    f"program) - do not send it again. Continue with what the task still needs, or answer done")
+        return None
+
+    def _sent(self, res, current, text, chat, step) -> int:
+        """A CONFIRMED send: remember it for the rest of the run (shown in every prompt, a second send
+        of it is refused); if the CURRENT part is about this message, it is done - measured: the model
+        never said subtask_done, stayed on "1. 微信已打开" for 15 steps. Only the current part: another
+        part with the same text (the same message to another chat) is its own part."""
+        self.done.append({"kind": "sent", "text": text, "chat": chat, "step": step})
+        self._log("program_confirmed", what="sent", text=text, chat=chat, step=step)
+        if "".join(text.split()) in "".join(res.plan[current].split()) and current < len(res.plan) - 1:
+            current, _ = self._next_part(res, current, "the program confirmed the message was sent")
+        return current
 
     def _end(self, res, t_start, status, message):
         res.status, res.message = status, message
@@ -466,6 +879,24 @@ class Agent:
             if seen[(s.action, s.result)] >= repeat:
                 return s.action
         return None
+
+
+def system_limits(cfg: dict) -> dict:
+    """config `system:` -> the limits validate_reply checks open_file / open_url against."""
+    from .action.apps import known_folders
+    from .action.system import roots_from_config
+    from .config import ROOT
+
+    sys_cfg = cfg.get("system", {}) or {}
+    folders = known_folders()
+    return {"roots": roots_from_config(sys_cfg, folders, str(ROOT)),
+            "extensions": list(sys_cfg.get("open_extensions") or []),
+            "schemes": list(sys_cfg.get("url_schemes") or ["http", "https"]),
+            "attach_roots": roots_from_config(sys_cfg, folders, str(ROOT), "attach_roots"),
+            "attach_extensions": list(sys_cfg.get("attach_extensions") or sys_cfg.get("open_extensions") or []),
+            "search_depth": int(sys_cfg.get("search_depth", 4)),
+            "search_seconds": float(sys_cfg.get("search_seconds", 2.0)),
+            "search_engine": str(sys_cfg.get("search_engine") or "google").lower()}
 
 
 def build_agent(cfg: dict, out=print) -> Agent:
@@ -525,11 +956,19 @@ def build_agent(cfg: dict, out=print) -> Agent:
                                                      "scale": scale_of(w["hwnd"])}   # layout.py
         return {**cap.clip_region(info), "hwnd": w["hwnd"]}
 
+    from .channels import perception_mode
+
+    limits = cfg.get("channels", {})
+
     def perceive(prefix, region):
+        """Perception routed by the app's UI channel (channels.py): uia -> UIA first, OCR only if
+        this step's UIA read is poor; hybrid / vision -> UIA + OCR (vision apps add their adapter)."""
         if not region:
             return no_window_perception()
-        p = runner.perceiver.perceive(prefix, region=region)
+        channel, ocr = perception_mode(cfg.get("apps", {}), state["window"].get("process"), limits)
+        p = runner.perceiver.perceive(prefix, region=region, ocr=ocr)
         p.window = dict(state["window"])
+        p.ui_stats["channel"] = channel
         return p
 
     def execute(action, p):
@@ -545,10 +984,11 @@ def build_agent(cfg: dict, out=print) -> Agent:
     agent = Agent(build_vlm(cfg["vlm"]), perceive, execute, focus, windows,
                  apps, app_names, SafetyGuard(cfg["executor"].get("max_text_len", 500)),
                  coords=cfg["vlm"].get("coords", "norm1000"), max_steps=a.get("max_steps", 15),
+                 steps_per_subtask=a.get("steps_per_subtask"),
                  max_marks=a.get("max_marks", 120), max_side=cfg["vlm"].get("max_side", 1280),
                  settle=cfg["verify"].get("settle_seconds", 0.6),
                  change_threshold=cfg["verify"].get("change_threshold", 0.002), session=runner.session, out=out,
-                 folders=known_folders(), adapters=adapters)
+                 folders=known_folders(), adapters=adapters, system=system_limits(cfg))
     agent.runner = runner                    # for test tools: same perception / OCR (one GPU model, not two)
     for adapter in agent.adapters.values():  # adapters re-read small strips enlarged with the same OCR
         adapter.ocr = runner.perceiver.ocr

@@ -22,13 +22,15 @@ class ActionExecutor:
         guard: SafetyGuard | None = None,
         move_duration: float = 0.15,
         dry_run: bool = False,
-        launcher=None,  # action.apps.AppLauncher, needed for open_app
+        launcher=None,  # action.apps.AppLauncher, needed for open_app / close_app
+        system=None,    # action.system.SystemOps (system channel); created on first use
     ):
         self.backend = backend
         self.guard = guard or SafetyGuard()
         self.move_duration = move_duration
         self.dry_run = dry_run
         self.launcher = launcher
+        self.system = system
 
     # ------------------------------------------------------------------ helpers
     def _resolve_point(self, a: Action, screen: ScreenInfo, items: list[OCRItem] | None) -> tuple[float, float]:
@@ -63,6 +65,8 @@ class ActionExecutor:
             self.guard.check(a)
             if a.action == "open_app":
                 return self._open_app(a, raw, t0)
+            if a.action in ("open_path", "close_app", "attach_path"):
+                return self._system(a, raw, t0)
             point = self._dispatch(a, screen, ocr_items)
             return ActionResult(raw, True, screen_point=point, duration=time.perf_counter() - t0)
         except SafetyViolation as e:
@@ -84,6 +88,36 @@ class ActionExecutor:
             return ActionResult(raw, True, duration=time.perf_counter() - t0)
         r = self.launcher.open(a.app)
         return ActionResult(raw, r.success, error=r.error, info=r.to_dict(), duration=time.perf_counter() - t0)
+
+    def _system(self, a: Action, raw: dict, t0: float) -> ActionResult:
+        """System channel (action/system.py): no screen, no coordinates. close_app goes through the
+        launcher's allow-list (the app name -> its processes), exactly like open_app."""
+        if self.system is None:
+            from .system import SystemOps
+
+            self.system = SystemOps()
+        if a.action == "close_app":
+            if self.launcher is None:
+                return ActionResult(raw, False, error="close_app: no app launcher configured")
+            try:
+                spec = self.launcher.resolve(a.app)
+            except SafetyViolation as e:
+                return ActionResult(raw, False, error=str(e), blocked=True, duration=time.perf_counter() - t0)
+            if self.dry_run:
+                log.info("[dry-run] close_app %s", spec.name)
+                return ActionResult(raw, True, duration=time.perf_counter() - t0)
+            n = self.system.close_app(spec.processes)
+            return ActionResult(raw, n > 0, error=None if n else f"no window of {spec.name} is open",
+                                info={"app": spec.name, "closed_windows": n}, duration=time.perf_counter() - t0)
+        if a.action == "attach_path":
+            if not self.dry_run:
+                self.system.copy_file(a.text.strip())
+                time.sleep(0.15)                  # clipboard listeners (Win+V history) read it first
+                self.backend.hotkey(["ctrl", "v"])
+            return ActionResult(raw, True, info={"attached": a.text.strip()}, duration=time.perf_counter() - t0)
+        if not self.dry_run:
+            self.system.open(a.text.strip())
+        return ActionResult(raw, True, info={"opened": a.text.strip()}, duration=time.perf_counter() - t0)
 
     def _dispatch(self, a: Action, screen: ScreenInfo, items) -> tuple[int, int] | None:
         b, dur = self.backend, self.move_duration

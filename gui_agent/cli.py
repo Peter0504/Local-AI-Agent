@@ -215,8 +215,8 @@ def _apps_for_model(cfg, launcher=None) -> tuple[list[str], list[tuple[str, list
 
 
 def cmd_plan(cfg, args):
-    """Task decomposition only (FR-203): instruction -> goal states. Text only, nothing on screen."""
-    from .planning.planner import looks_conditional, plan_task_full
+    """Task decomposition only (FR-203): instruction -> parts. Text only, nothing on screen."""
+    from .planning.planner import looks_conditional, plan_parts
     from .planning.vlm import build_vlm
 
     launcher = None
@@ -225,12 +225,11 @@ def cmd_plan(cfg, args):
 
         launcher = build_launcher(cfg)
     t0 = time.perf_counter()
-    subtasks, must_act, err = plan_task_full(build_vlm(cfg["vlm"]), " ".join(args.task),
-                                             _apps_for_model(cfg, launcher)[0])
+    parts, must_act, err = plan_parts(build_vlm(cfg["vlm"]), " ".join(args.task), _apps_for_model(cfg, launcher)[0])
     print("task type:", "DO IT NOW" if must_act else "MAKE SURE (an existing result counts)",
           "- by rule (conditional phrasing)" if looks_conditional(" ".join(args.task)) else "- by the model")
-    for i, s in enumerate(subtasks, 1):
-        print(f"{i}. {s}")
+    for i, x in enumerate(parts, 1):
+        print(f"{i}. {x.label()}")
     print(f"({time.perf_counter() - t0:.1f}s)" + (f"  planner fallback: {err}" if err else ""))
     return 0 if not err else 1
 
@@ -243,7 +242,7 @@ def cmd_step(cfg, args):
     from .action.safety import SafetyGuard
     from .perception.window import open_windows
     from .pipeline import build_runner
-    from .planning.planner import plan_task
+    from .planning.planner import plan_parts
     from .planning.prompt import build_step_prompt
     from .planning.validate import retry_note, validate_reply
     from .planning.vlm import build_vlm
@@ -256,7 +255,8 @@ def cmd_step(cfg, args):
     if args.subtasks:
         plan, err = list(args.subtasks), None
     else:
-        plan, err = plan_task(vlm, task, app_names)
+        parts, _, err = plan_parts(vlm, task, app_names)
+        plan = [x.goal for x in parts]
     p = runner.perceiver.perceive("step", region=region_fn() if region_fn else None)
     wins = open_windows() if sys.platform == "win32" else []
     agent_cfg = cfg.get("agent", {})
@@ -266,7 +266,9 @@ def cmd_step(cfg, args):
     replies, user = [], sp.user
     for attempt in (1, 2):                                  # one retry with the refusal reason
         r = vlm.ask(user, image=sp.image, system=sp.system, schema=sp.schema)
-        d = validate_reply(r.text, sp.marks, p, apps, guard, cfg["vlm"].get("coords", "norm1000"))
+        from .agent import system_limits
+
+        d = validate_reply(r.text, sp.marks, p, apps, guard, cfg["vlm"].get("coords", "norm1000"), system_limits(cfg))
         replies.append({"attempt": attempt, "reply": r.text, "seconds": round(r.seconds, 2), "decision": d.to_dict()})
         if d.ok:                     # refused - blocked ones too - get ONE retry with the reason:
             break                    # the model may choose a safe / allowed action instead
@@ -305,24 +307,161 @@ def cmd_step(cfg, args):
 
 
 def cmd_agent(cfg, args):
-    """FR-205: one natural-language instruction -> the whole agent runs (and really acts)."""
+    """FR-205: one natural-language instruction -> the whole agent runs (and really acts).
+    Without a task: interactive - type tasks one after another (models loaded once), judge each."""
     from .agent import build_agent
-    from .notify import notify_finished, remember_terminal
+    from .notify import remember_terminal
 
-    terminal = remember_terminal()          # NOW, while the user's terminal is still in front
-    task = " ".join(args.task)
     if args.max_steps:
         cfg.setdefault("agent", {})["max_steps"] = args.max_steps
+    terminal = remember_terminal()          # NOW, while the user's terminal is still in front
     agent = build_agent(cfg)
+    if args.task:
+        r, _ = _run_with_answers(agent, " ".join(args.task), cfg, args, terminal)
+        return 0 if r.ok else 1
+    return _interactive(agent, cfg, args, terminal)
+
+
+def _run_with_answers(agent, task, cfg, args, terminal, new_log=None, max_questions=3):
+    """Run; when the agent stops to ASK (needs_user), ask the user here and run the task again with
+    the answer - instead of going straight to "did it work?". Measured: "several files are called
+    'Guide SOP.pdf' - which one?" was printed and the next prompt was the verdict, no way to choose.
+    A numbered choice (files) is passed to the agent as data; any other answer is added to the task.
+    Returns (last result, all log folders)."""
+    chosen, asked, logs = [], 0, []
+    while True:
+        if new_log:
+            new_log()
+        r = _run_task(agent, task, cfg, args, terminal, chosen or None)
+        logs.append(r.session_dir or "")
+        if r.status != "needs_user" or asked >= max_questions:
+            return r, logs
+        asked += 1
+        try:
+            if r.choices:
+                ans = input(f"choose 1-{len(r.choices)} (Enter = none, stop here)> ").strip()
+            else:
+                ans = input("your answer for the agent (Enter = none, stop here)> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return r, logs
+        if not ans:
+            return r, logs
+        if r.choices:
+            if not ans.isdigit() or not 1 <= int(ans) <= len(r.choices):
+                print(f"not a number from 1 to {len(r.choices)} - stopped here")
+                return r, logs
+            chosen.append(r.choices[int(ans) - 1])
+            print(f"-> {chosen[-1]}  (the task runs again with this file)")
+        else:
+            task = f"{task}（用户补充：{ans}）"
+            print(f"-> the task runs again: {task}")
+
+
+def _run_task(agent, task, cfg, args, terminal, chosen_files=None):
+    from .agent import AgentResult
+    from .notify import notify_finished
+
     print(f"task: {task}\nHands off keyboard and mouse. To stop: move the mouse into a screen corner, or Ctrl+C.")
     time.sleep(2)
-    r = agent.run(task)
+    try:
+        r = agent.run(task, chosen_files=chosen_files) if chosen_files else agent.run(task)
+    except KeyboardInterrupt:                # interactive: Ctrl+C stops THIS task, not the session
+        r = AgentResult("interrupted", message="Ctrl+C", task=task, session_dir=getattr(agent.session, "dir", None))
+    except Exception as e:  # noqa: BLE001  e.g. pyautogui fail-safe (mouse in a corner) = stopped by the user
+        r = AgentResult("crashed", message=f"{type(e).__name__}: {e}", task=task,
+                        session_dir=getattr(agent.session, "dir", None))
     bar = "=" * 70
     print(f"\n{bar}\n  {'FINISHED' if r.ok else 'STOPPED'}: {r.status.upper()} after {r.steps} step(s), {r.seconds}s"
           + (f"\n  {r.message}" if r.message else "") + f"\n  log: {r.session_dir}\n{bar}")
     if cfg.get("agent", {}).get("notify", True) and not args.no_notify:
         notify_finished(terminal, r.ok)     # sound + this terminal back in front + taskbar flash
-    return 0 if r.ok else 1
+    return r
+
+
+def _warn_if_hidden(terminal) -> None:
+    """Windows may refuse to bring the terminal back to the front (the taskbar button only flashes) -
+    then what the user types goes into the window in front, e.g. WeChat's message box."""
+    if sys.platform != "win32" or not terminal:
+        return
+    import ctypes
+
+    if int(ctypes.windll.user32.GetForegroundWindow() or 0) != int(terminal):
+        print("!! this terminal is NOT in front - click into it before typing (else the keys go to another window)")
+
+
+RESULTS_HEADER = ["time", "task", "run", "verdict", "note", "agent_status", "steps", "seconds", "log"]
+
+
+def _interactive(agent, cfg, args, terminal):
+    """Type a task, Enter = run it. r = the last task again. q = quit. An EMPTY line does nothing (a
+    stray Enter must never re-run a task that sends a message). After every run YOU
+    say whether it worked (the agent's own "done" is not the verdict); one row per run is appended to
+    runs/manual/results.csv right away (Excel opens it: utf-8 with BOM)."""
+    import csv
+    import os
+
+    from .session_log import SessionLog
+
+    path = os.path.join(cfg["capture"]["save_dir"], "manual", "results.csv")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    rows = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    print(f"interactive agent - models loaded once. Results: {path}\n"
+          "  type a task + Enter = run it | r = the last task again | q = quit\n"
+          "  Ctrl+C or the mouse in a screen corner stops the RUNNING task only")
+    last = None
+    while True:
+        _warn_if_hidden(terminal)
+        # the prompt never shows a task: measured, "task [Enter = <last task>]>" right after the verdict
+        # looked like the window was LOCKED to that task - it only waits for the next one
+        if last:
+            print(f"\n--- next: type ANY new task | r = run again: {last} | q = quit ---")
+        try:
+            line = input("task> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if line.lower() in ("q", "quit", "exit"):
+            break
+        if not line:
+            continue                                   # a stray Enter runs nothing
+        task = last if line.lower() == "r" and last else line
+        if line.lower() == "r" and not last:
+            continue
+        last = task
+        # the model SERVER first: without Ollama nothing can be planned - that is not the agent failing
+        # and must not become a "fail" row (measured: 2 runs recorded as fail, 0 steps, Ollama not started)
+        problem = getattr(getattr(agent, "vlm", None), "check", lambda: None)()
+        if problem:
+            print(f"NOT RUN, not recorded: {problem}\n  then press Enter to run the task.")
+            continue
+        def new_log():                                 # one log folder per run: `run explain` shows only it
+            agent.session = agent.runner.session = SessionLog(cfg["capture"]["save_dir"])
+
+        r, logs = _run_with_answers(agent, task, cfg, args, terminal, new_log)
+        if r.status == "model_unreachable":           # Ollama stopped during the run
+            print("not recorded: the model server stopped answering - start Ollama, then press Enter to run again")
+            continue
+        run_no = sum(row["task"] == task for row in rows) + 1
+        try:
+            answer = input(f"run {run_no} of this task - did it work? y / n, then a note (e.g. 'n typed hello twice')> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        verdict, _, note = answer.partition(" ")
+        verdict = {"y": "pass", "n": "fail"}.get(verdict.lower(), "?")
+        row = dict(zip(RESULTS_HEADER, [time.strftime("%Y-%m-%d %H:%M:%S"), task, run_no, verdict, note.strip(),
+                                        r.status, r.steps, r.seconds, " ; ".join(x for x in logs if x)]))
+        new_file = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8-sig" if new_file else "utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=RESULTS_HEADER)
+            if new_file:
+                w.writeheader()
+            w.writerow(row)
+        rows.append(row)
+        done = [x for x in rows if x["verdict"] in ("pass", "fail")]
+        print(f"saved: {verdict}. All runs so far: {sum(x['verdict'] == 'pass' for x in done)}/{len(done)} passed")
+    return 0
 
 
 def cmd_open_app(cfg, args):
@@ -366,7 +505,7 @@ def main(argv=None):
     sm.add_argument("--shapes", action="store_true", help="also add edge-detected boxes (default: only without UIA)")
     sm.add_argument("--max-side", type=int, default=1280)
     ag = sub.add_parser("agent", help="run the agent on a natural-language task (really acts)")
-    ag.add_argument("task", nargs="+")
+    ag.add_argument("task", nargs="*", help="empty = interactive: type tasks one after another")
     ag.add_argument("--max-steps", type=int, help="override agent.max_steps")
     ag.add_argument("--no-notify", action="store_true", help="no sound / no terminal to front at the end")
     pl = sub.add_parser("plan", help="break a task into goal states (local model, text only)")

@@ -14,6 +14,8 @@ have clicked 关闭; looking at what is under the point and comparing names refu
 """
 from __future__ import annotations
 
+import ntpath
+
 from dataclasses import dataclass, field
 
 from ..action.safety import SafetyGuard, SafetyViolation
@@ -44,6 +46,8 @@ class Decision:
     single_line: bool = False                        # type/fill target is a one-line text field
     terminal: str | None = None                      # "done" | "ask_user" | "subtask_done" (no action to run)
     message: str = ""                                # done summary / question for the user
+    choices: list[str] = field(default_factory=list)  # ask_user with a fixed list (e.g. files): the answers
+    note: str = ""                                   # how the program changed the step (agent.browser_adjust)
 
     def to_dict(self) -> dict:
         return {k: v for k, v in self.__dict__.items()}
@@ -140,8 +144,28 @@ def _fail(d: Decision, msg: str, blocked: bool = False) -> Decision:
     return d
 
 
+def resolve_attach(target: str, system: dict) -> tuple[str | None, str | None, list[str]]:
+    """The file a name means, within the system channel's attach limits: (path, None, []) |
+    (None, why, []) | (None, why, candidates). A file the user already chose for this name (the run is
+    started again after "which one?") is taken - and still checked like any other."""
+    from ..action.system import find_file
+
+    low = (target or "").lower().strip("\"'")
+    chosen = next((c for c in system.get("chosen") or []
+                   if low in (ntpath.basename(c).lower(), ntpath.splitext(ntpath.basename(c))[0].lower())), None)
+    return find_file(chosen or target, system.get("attach_roots") or [], system.get("attach_extensions", []),
+                     system.get("search_depth", 4), system.get("search_seconds", 2.0))
+
+
+def which_file_question(target: str, candidates: list[str]) -> str:
+    return (f"有多个文件叫 {target!r}，请说明要发送哪一个（写完整路径）：\n"
+            + "\n".join(f"  {i}. {c}" for i, c in enumerate(candidates, 1)))
+
+
 def validate_reply(text: str, marks: list[Mark], perception: PerceptionResult, apps: list[tuple[str, list[str]]],
-                   guard: SafetyGuard | None = None, coords: str = "norm1000") -> Decision:
+                   guard: SafetyGuard | None = None, coords: str = "norm1000", system: dict | None = None) -> Decision:
+    """system: the system channel's limits {"roots": [folders], "extensions": [...], "schemes": [...]}
+    (agent.build_agent from config `system:`); None = open_file / open_url are not available."""
     d = Decision(ok=False)
     obj = extract_json(text)
     if not isinstance(obj, dict):
@@ -222,6 +246,41 @@ def validate_reply(text: str, marks: list[Mark], perception: PerceptionResult, a
             return _fail(d, f"app {obj.get('app')!r} is not allowed; allowed: {', '.join(a for a, _ in apps)}",
                          blocked=True)
         acts = [{"action": "open_app", "app": app}]
+    elif d.kind in ("open_file", "open_url"):
+        if not system:
+            return _fail(d, f"{d.kind} is not available here - do it on the screen")
+        from ..action.system import EXECUTABLE_EXTENSIONS, check_url, resolve_file
+
+        target = str(txt or "").strip()
+        if d.kind == "open_file":
+            path, why = resolve_file(target, system.get("roots", []), system.get("extensions", []))
+            if why:
+                blocked = target.lower().endswith(tuple(EXECUTABLE_EXTENSIONS))
+                return _fail(d, why, blocked=blocked)
+            d.target, acts = path, [{"action": "open_path", "text": path}]
+        else:
+            why = check_url(target, system.get("schemes", ["http", "https"]))
+            if why:
+                return _fail(d, why, blocked=True)
+            d.target, acts = target, [{"action": "open_path", "text": target}]
+    elif d.kind == "attach_file":
+        if not system or not system.get("attach_roots"):
+            return _fail(d, "attach_file is not available here")
+        target = d.target = str(txt or "").strip()
+        path, why, candidates = resolve_attach(target, system)
+        if candidates:                        # never guess which file leaves the machine: the user says
+            d.terminal, d.ok, d.choices = "ask_user", True, candidates
+            d.message = which_file_question(target, candidates)
+            return d
+        if why:
+            return _fail(d, why, blocked="programs" in why)
+        d.target, acts = path, [{"action": "attach_path", "text": path}]
+    elif d.kind == "close_app":
+        app = _resolve_app(str(obj.get("app") or ""), apps)
+        if app is None:
+            return _fail(d, f"app {obj.get('app')!r} is not allowed; allowed: {', '.join(a for a, _ in apps)}",
+                         blocked=True)
+        d.target, acts = app, [{"action": "close_app", "app": app}]
     elif d.kind == "wait":
         acts = [{"action": "wait", "seconds": 1.5}]
 

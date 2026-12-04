@@ -4,7 +4,7 @@ capture:
   save_dir: runs          # screenshots / overlays / jsonl logs (local disk only, NFR-001)
 
 ocr:
-  engine: easyocr         # easyocr | paddleocr | none
+  engine: easyocr         # easyocr | paddleocr | rapidocr (PP-OCR on onnxruntime, Week 3) | none
   languages: [ch_sim, en] # easyocr codes (paddle's "ch" models read Chinese + English)
   use_gpu: false
   model_dir: models/ocr   # pre-downloaded weights live here (intranet: no download)
@@ -15,12 +15,44 @@ ocr:
   # PaddleOCR only (engine: paddleocr). mobile = fast; server = more accurate, ~3x slower
   paddle_det_model: PP-OCRv5_mobile_det
   paddle_rec_model: PP-OCRv5_mobile_rec
+  paddle_mkldnn: false    # oneDNN CPU acceleration; on = "ConvertPirAttribute2RuntimeAttribute" error (Win, 3.3.1)
+  # RapidOCR only (engine: rapidocr). Empty = the models inside the wheel (3.10: PP-OCRv6 small).
+  rapid_version:          # e.g. PP-OCRv4 / PP-OCRv5 (downloaded once on first use)
+  rapid_model_type:       # e.g. mobile / server / small
+  rapid_dml: false        # true = GPU through DirectML (pip install onnxruntime-directml instead of onnxruntime)
   max_side: 1920          # downscale long side before OCR for speed (NFR-102: <2s); 0 = off
 
 uia:                      # UI Automation as a second perception source (Windows)
   enabled: true           # read the target window's controls: exact names + text content
   max_elements: 1500      # cap per perception (big web pages / spreadsheets can have thousands)
   time_budget: 2.0        # seconds per tree walk; what was read so far is kept
+
+channels:                 # Week 3 - how each app is operated (gui_agent/channels.py)
+  # UI channel per app: uia (UIA only, no OCR) | hybrid (UIA + OCR) | vision (OCR + model + adapter).
+  # Measured by `python scripts/channel_probe.py` -> config/channels.yaml; set apps.<name>.channel in
+  # local.yaml to override. Not measured = hybrid (= Week 2 behaviour).
+  uia_coverage: 0.85      # uia: UIA knows at least this share of the OCR text ...
+  uia_min_named: 10       #      ... and reports at least this many named controls
+  vision_max_named: 5     # vision: UIA reports this many named controls or fewer (= no usable tree)
+  fallback_min_named: 5   # a uia app whose read of ONE step has fewer named controls -> OCR for that step
+
+system:                   # Week 3 - the system channel: open / close without reading the screen
+  # open_file looks for a file NAME only in these folders (desktop / documents = this user's, read from
+  # Windows; other entries: paths relative to the project). Never in subfolders, never anywhere else.
+  open_roots: [desktop, documents, data/dummy_files]
+  # only documents - never programs or scripts (.exe .bat .cmd .ps1 .lnk .vbs .msi ... are refused)
+  open_extensions: [.txt, .md, .csv, .json, .log, .pdf, .png, .jpg, .jpeg, .docx, .xlsx, .pptx, .html]
+  url_schemes: [http, https]
+  # attach_file (send a file in a chat: clipboard + Ctrl+V, no file dialog). Searched INCLUDING subfolders
+  # (search_depth levels, at most search_seconds); several files with the name -> the user is asked.
+  # Decided 2026-12: desktop + documents + downloads + test files (a file sent leaves the machine).
+  attach_roots: [desktop, documents, downloads, data/dummy_files]
+  attach_extensions: [.txt, .md, .csv, .pdf, .png, .jpg, .jpeg, .doc, .docx, .xls, .xlsx, .ppt, .pptx]
+  search_depth: 4
+  search_seconds: 2.0
+  # web_search parts: the search page is opened as an address in a NEW tab (google | bing | baidu) -
+  # not the browser's own default engine (measured: changed to Yahoo by McAfee). A task naming an engine wins.
+  search_engine: google
 
 executor:
   dry_run: false          # true = log actions but don't move the real mouse
@@ -114,6 +146,9 @@ vlm:                      # local multimodal model via Ollama (Week 2). NFR-001:
                           #   `run vlm-check --both-conventions`: norm1000 40 hits vs pixels 1 (4 runs)
 
 agent:                    # the perceive -> plan -> act loop (Week 2)
-  max_steps: 15           # model decisions per task before giving up (status max_steps)
+  max_steps: 40           # safety net: model decisions per WHOLE task before giving up (status max_steps)
+  steps_per_subtask: 8    # steps ONE subtask may take; starts again when the plan moves on (status no_progress).
+                          #   Was: a flat 15 per task - a 2-part task needed 9 steps with nothing wasted, so
+                          #   longer tasks were cut off, while a loop on one subtask could run all 15
   notify: true            # at the end: sound + the terminal back in front + its taskbar button flashes
   max_marks: 120          # numbered elements listed for the model (Explorer has ~250 UIA controls)

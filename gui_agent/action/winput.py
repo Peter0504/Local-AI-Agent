@@ -172,6 +172,27 @@ def set_clipboard_text(text: str) -> None:
         u.CloseClipboard()
 
 
+def set_clipboard_files(paths: list[str]) -> None:
+    """Files on the clipboard like Explorer's Ctrl+C (CF_HDROP + "Preferred DropEffect" = copy), so a
+    Ctrl+V in a chat attaches them. Replaces what was on the clipboard."""
+    from .system import dropfiles_bytes
+
+    u, k = _clip_api()
+    u.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    u.RegisterClipboardFormatW.restype = wintypes.UINT
+    h_drop = _global_copy(k, dropfiles_bytes(paths))
+    h_effect = _global_copy(k, (1).to_bytes(4, "little"))          # DROPEFFECT_COPY, never "move"
+    effect = u.RegisterClipboardFormatW("Preferred DropEffect")
+    _open_clipboard(u)
+    try:
+        u.EmptyClipboard()
+        if not u.SetClipboardData(15, h_drop):                       # CF_HDROP
+            raise OSError("SetClipboardData(CF_HDROP) failed")
+        u.SetClipboardData(effect, h_effect)
+    finally:
+        u.CloseClipboard()
+
+
 def ime_state(hwnd: int | None = None) -> dict:
     """Best-effort: keyboard layout language + whether the IME is in native (Chinese) mode."""
     imm = ctypes.windll.imm32

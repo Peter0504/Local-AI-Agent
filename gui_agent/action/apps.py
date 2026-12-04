@@ -102,7 +102,30 @@ def known_folders() -> dict[str, str]:
         buf = ctypes.create_unicode_buffer(260)
         if ctypes.windll.shell32.SHGetFolderPathW(0, csidl, 0, 0, buf) == 0:
             out[name] = buf.value
+    downloads = _downloads_folder()
+    if downloads:
+        out["Downloads"] = downloads
     return out
+
+
+def _downloads_folder() -> str | None:
+    """Downloads has no CSIDL: SHGetKnownFolderPath(FOLDERID_Downloads); it may be moved to another drive."""
+    import ctypes
+    import os
+    import uuid
+    from ctypes import wintypes
+
+    guid = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID("374DE290-123F-4565-9164-39C4925E467B").bytes_le)
+    out = ctypes.c_wchar_p()
+    try:
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)) == 0:
+            path = out.value
+            ctypes.windll.ole32.CoTaskMemFree(out)
+            return path
+    except (AttributeError, OSError):
+        pass
+    p = os.path.join(os.environ.get("USERPROFILE", ""), "Downloads")
+    return p if os.path.isdir(p) else None
 
 
 BROWSER_WORDS = ["浏览器", "默认浏览器", "browser", "web browser", "default browser"]

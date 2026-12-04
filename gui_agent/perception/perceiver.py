@@ -20,32 +20,37 @@ class Perceiver:
         self.save = save
         self.ui_reader = ui_reader
 
-    def perceive(self, prefix: str = "perceive", overlay: bool = False, region: dict | None = None) -> PerceptionResult:
+    def perceive(self, prefix: str = "perceive", overlay: bool = False, region: dict | None = None,
+                 ocr=True) -> PerceptionResult:
         """region: {left, top, width, height[, hwnd]} in OS coordinates (e.g. one app window);
         None = whole monitor. With an hwnd, that window's UIA controls are read too.
-        Coordinates in the result are pixels of THAT capture; ScreenInfo maps them back to the screen."""
+        Coordinates in the result are pixels of THAT capture; ScreenInfo maps them back to the screen.
+        ocr: True = always (default); False = never; a function (elements, ui_stats) -> bool = read UIA
+        FIRST and run OCR only if it says so (channels.py: a 'uia' app whose UIA read is poor)."""
         hwnd = (region or {}).get("hwnd")
         rect = {k: v for k, v in region.items() if k != "hwnd"} if region else None
         t0 = time.perf_counter()
         img, info = self.capturer.capture(rect) if rect else self.capturer.capture()
         t1 = time.perf_counter()
-        items = self.ocr.recognize(img)
-        t2 = time.perf_counter()
         elements, ui_error, ui_stats = [], None, {}
         if self.ui_reader is not None and hwnd:
             try:
                 elements, ui_stats = self.ui_reader(info, hwnd)
             except Exception as e:  # noqa: BLE001  UIA is an extra source: never let it break perception
                 ui_error = f"{type(e).__name__}: {e}"
+        t2 = time.perf_counter()
+        run_ocr = ocr(elements, ui_stats) or bool(ui_error) if callable(ocr) else bool(ocr)
+        items = self.ocr.recognize(img) if run_ocr else []
         t3 = time.perf_counter()
+        ui_stats = {**dict(ui_stats or {}), "ocr_ran": run_ocr}
         res = PerceptionResult(
             image=img,
             screen=info,
             ocr_items=items,
-            timings={"capture": t1 - t0, "ocr": t2 - t1, "uia": t3 - t2, "total": t3 - t0},
+            timings={"capture": t1 - t0, "uia": t2 - t1, "ocr": t3 - t2, "total": t3 - t0},
             ui_elements=elements,
             ui_error=ui_error,
-            ui_stats=dict(ui_stats or {}),
+            ui_stats=ui_stats,
         )
         if self.save:
             res.image_path = self.capturer.save(img, prefix)

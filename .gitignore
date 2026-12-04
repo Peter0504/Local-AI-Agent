@@ -17,32 +17,35 @@ models/
 
 # personal settings (paths, overrides)
 config/local.yaml
+# measured on this machine by scripts/channel_probe.py
+config/channels.yaml
 
-# collected / generated on your machine - real screenshots and test files, never commit
-data/uia_samples/
-data/dummy_files/
-# OCR test screenshots of your own desktop: keep only the synthetic samples
-data/test_images/*
-!data/test_images/sample_*.png
+# collected / generated on this machine: real screenshots and test files - never commit
+data/
+
+# weekly plans / reports (kept on this machine) and Word / Excel lock files
+docs/WEEK*_PLAN.*
+docs/WEEK*_REPORT.*
+docs/OPEN_SOURCE_REFERENCE.*
+~$*
 
 # ---- kept on this machine only: tests and measurement tools (not part of the agent) ----
 tests/
 pytest.ini
 .vscode/
-data/
-docs/WEEK1_PLAN.md
-docs/WEEK1_REPORT.md
-docs/WEEK2_PLAN.md
+evals/
+scripts/archive/
 scripts/action_checks.py
 scripts/integration_test.py
 scripts/explain_session.py
 scripts/vlm_check.py
-evals/
-scripts/archive/
+scripts/notepad_notice.py
+scripts/channel_probe.py
+scripts/ocr_compare.py
+scripts/wechat_title.py
 gui_agent/perception/ui_eval.py
 gui_agent/action/hover_check.py
 gui_agent/action/type_check.py
 gui_agent/action/hotkey_check.py
 gui_agent/action/action_check.py
 gui_agent/action/sandbox_targets.py
-scripts/notepad_notice.py

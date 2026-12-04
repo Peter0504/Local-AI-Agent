@@ -20,7 +20,10 @@ from ..perception.types import PerceptionResult
 
 # What the model may answer. Mapped to executor Actions by validate.py.
 CLICKS = ("click", "double_click", "right_click")
-MODEL_ACTIONS = CLICKS + ("fill", "type", "hotkey", "scroll", "open_app", "wait", "subtask_done", "done", "ask_user")
+# system channel (Week 3, action/system.py): open_file / open_url / close_app need no screen reading
+SYSTEM_ACTIONS = ("open_file", "open_url", "close_app", "attach_file")
+MODEL_ACTIONS = CLICKS + ("fill", "type", "hotkey", "scroll", "open_app") + SYSTEM_ACTIONS + (
+    "wait", "subtask_done", "done", "ask_user")
 
 # Structured output (Ollama turns it into a grammar): keys, ORDER and types are fixed.
 # EVERY field is required: with optional fields the grammar lets the model stop after
@@ -65,6 +68,14 @@ Actions:
 - hotkey: {"keys": "ctrl+s"} - also single keys: "enter", "esc", "tab", "f2".
 - scroll: {"direction": "up" | "down", "mark": N (optional, where to scroll)}.
 - open_app: {"app": "<one of: {apps}>"} - opens it or brings it to the front.
+- open_file: {"text": "<file name, e.g. 项目说明.txt>"} - opens a document with its default program,
+  found by name on the Desktop, in Documents and in the test folder - no need to find it on screen.
+- open_url: {"text": "https://..."} - opens a web address in the default browser.
+- close_app: {"app": "<one of: {apps}>"} - closes that app like its X button (a "save?" question may appear).
+- attach_file: {"text": "<file name, with or without extension, or full path>"} - SENDS that local file
+  in the chat app, from any window: the program opens the app and the chat, pastes the file, presses
+  Enter and checks that it arrived - all in this ONE step (found by name on the Desktop, in Documents,
+  Downloads and the test folder, also in subfolders).
 - wait: {} - the screen is still changing (loading).
 - subtask_done: {"text": "<what on the screenshot shows it>"} - the CURRENT subtask is already visibly
   reached; you then get the next subtask. Nothing is clicked.
@@ -83,10 +94,14 @@ Rules:
 - To write NEW content in an editor that already shows a document, open a new one first (hotkey
   "ctrl+n" or the New tab button). Never type into or save over an existing document the task does
   not name.
+- Prefer open_file / open_url / close_app when they do the job: they do not depend on reading the
+  screen. Typing, menus and dialogs inside an app still happen on the screen.
 - To save into a folder listed under "Folders", type its FULL path plus the file name into the Save
   dialog's file name field (e.g. C:\\Users\\me\\Desktop\\note_1) and press Save - no clicking through folders.
 - In File Explorer and on the desktop, open a file or folder with double_click; a single click only
   selects it.
+- To send a FILE in a chat: attach_file, nothing before or after it. Never click a file message
+  in the chat, never look for the file in a file dialog or in File Explorer.
 - Text typed into a chat or search box is NOT sent yet: end it with "\\n" (Enter) or click the send /
   search button. A message is sent only when it shows up in the conversation, not in the input box.
 - For type, give the mark of the field unless the last result proves the cursor is already in it.
@@ -96,7 +111,8 @@ Rules:
   MAKE SURE  - only the end state matters: if it is already so, answer done WITHOUT doing it again
                (no duplicate message, no second file).
 - The LAST subtask done = the whole Task done: judge it against the Task line at the top, not
-  against the wording of the plan (a plan can stop too early, e.g. at "text typed").
+  against the wording of the plan (a plan can stop too early, e.g. at "text typed"). What is listed
+  under "Done in this run" IS done, even when it is not on this screenshot (another app is in front).
 - Say subtask_done / done ONLY with evidence you can point to: in the screenshot, in "The screenshot
   shows" or in "Open windows" (e.g. a newly opened file is a window in that list). The result of your
   last step tells you what really changed; never assume an effect it does not show.
@@ -156,11 +172,23 @@ def screen_text(perception: PerceptionResult, address: str | None = None) -> str
     return line + (f"\nAddress bar: {address}" if address else "")
 
 
+def context_text(context: dict | None) -> str:
+    """What the app's adapter read (the program, not the model): e.g. which WeChat chat is open.
+    Measured: without it the model said "I'm in <name>'s chat window" 3 times while another chat
+    (or 文件传输助手) was open, and typed into the wrong chats."""
+    if not context or "chat" not in context:
+        return ""
+    chat = context.get("chat")
+    return ("\nOpen chat (its title, read by the program): " + repr(chat)) if chat else \
+        "\nOpen chat: none (no chat title readable)"
+
+
 def build_step_prompt(task: str, plan: list[str], current: int, perception: PerceptionResult,
                       apps: list[str], windows: list[dict] | None = None, steps: list[StepLog] | None = None,
                       max_marks: int = 120, max_side: int = 1280, address: str | None = None,
                       must_act: bool | None = None, folders: dict | None = None,
-                      hints: str | None = None) -> StepPrompt:
+                      hints: str | None = None, done: list[str] | None = None,
+                      context: dict | None = None) -> StepPrompt:
     """Everything for one model call. The badge image covers the WHOLE captured window (no crop), so
     an x/y answer in 0..1000 maps straight to screenshot pixels (planning.parse.to_pixel)."""
     marks = collect_marks(perception, max_marks=max_marks)
@@ -171,9 +199,11 @@ def build_step_prompt(task: str, plan: list[str], current: int, perception: Perc
             "DO IT NOW (results that already existed do not count)" if must_act
             else "MAKE SURE (if it is already so, just answer done - do not repeat it)")),
         "Plan:\n" + plan_text(plan, current),
+        *(["Done in this run (checked by the program - never do these again):\n"
+            + "\n".join(f"- {x}" for x in done)] if done else []),
         "Open windows:\n" + windows_text(windows or []),
         *(["Folders:\n" + "\n".join(f"- {k}: {v}" for k, v in folders.items())] if folders else []),
-        "The screenshot shows:\n" + screen_text(perception, address),
+        "The screenshot shows:\n" + screen_text(perception, address) + context_text(context),
         *([f"How to use {(perception.window or {}).get('title') or 'this app'}:\n{hints}"] if hints else []),
         "Your recent steps:\n" + history_text(steps or []),
         "Elements on the screenshot (number: [role] name):\n" + marks_prompt_text(marks),

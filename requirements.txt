@@ -10,7 +10,15 @@ uiautomation>=2.0; sys_platform == "win32"   # UI element tree (ground truth + p
 
 # ---- OCR: install ONE of these (FR-002) ----
 easyocr>=1.7          # pulls torch; models must be pre-downloaded for intranet use
-# paddleocr>=2.7      # + paddlepaddle (or paddlepaddle-gpu); better for Chinese UI text
+# PaddleOCR (optional, ocr.engine: paddleocr). Checked: paddlepaddle==3.3.1 + paddleocr==3.7.0 have
+# Windows / Python 3.13 wheels and match gui_agent/perception/ocr.py. They pull opencv-contrib-python,
+# which clashes with opencv-python (both are "cv2") -> try them in a separate venv first (.venv-paddle).
+# paddlepaddle==3.3.1
+# paddleocr==3.7.0
+# RapidOCR (ocr.engine: rapidocr) - the same PP-OCR models on onnxruntime, no Paddle framework; models are
+# inside the wheel (offline), uses opencv-python-headless like EasyOCR (no cv2 clash). Checked: Win/Py3.13.
+# rapidocr==3.10.0
+# onnxruntime
 
 # ---- dev ----
 pytest>=7.0
