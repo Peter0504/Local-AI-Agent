@@ -145,14 +145,30 @@ def browser_adjust(d: Decision, p) -> str | None:
     x, y = d.point
     b = bar.bbox
     if b.x1 <= x <= b.x2 and b.y1 <= y <= b.y2:
+        note = _go_to_address(d)
         if not page or _NEW_TAB.match(page):
-            return None
+            return note
         typed = [a for a in d.actions if a.get("action") == "type"]
         d.actions = [{"action": "hotkey", "keys": ["ctrl", "t"]}] + typed
-        return "in a NEW tab (ctrl+t) - the page that was open stays"
+        return "in a NEW tab (ctrl+t) - the page that was open stays" + (f"; {note}" if note else "")
     if d.kind == "click" and _SEARCH_PAGE.search(page) and (d.under or "").startswith("[Hyperlink]"):
         d.actions = [{**d.actions[0], "button": "middle"}]
         return "opened in a NEW background tab (middle click) - this results page stays in front"
+    return None
+
+
+_WEB_ADDRESS = re.compile(r"^(?:https?://|www\.)\S+$|^[\w-]+(?:\.[\w-]+)+(?:/\S*)?$", re.I)
+
+
+def _go_to_address(d: Decision) -> str | None:
+    """A web address typed into the address bar is opened (Enter added). Measured (accept A08, 3/3):
+    "https://example.com" typed, no Enter - the tab stayed "New Tab", the model saw the address in
+    the bar and said done."""
+    for a in d.actions:
+        text = a.get("text") or ""
+        if a.get("action") == "type" and not text.endswith("\n") and _WEB_ADDRESS.match(text.strip()):
+            a["text"] = text.strip() + "\n"
+            return "Enter added: the address is opened"
     return None
 
 
@@ -171,6 +187,32 @@ def only_open(subtask: str, names: list[str]) -> bool:
         s = re.sub(re.escape(n), "", s, flags=re.I)
     s = _OPEN_WORDS.sub("", s)
     return not re.sub(r"[\W_]", "", s)
+
+
+_CLOSE_WORDS = re.compile(r"已经|已|被|关闭|关掉|关上|退出|并且|并|且|窗口|程序|应用|"
+                          r"\b(is|are|was|closed|close|quit|exited|and|the|window|app)\b", re.I)
+
+
+def only_closed(subtask: str, names: list[str]) -> bool:
+    """Is this subtask ONLY "<app> is closed" (e.g. "记事本已关闭")?"""
+    s = subtask or ""
+    if not any(n.lower() in s.lower() for n in names if n) or not re.search(r"关闭|关掉|关上|退出|closed", s, re.I):
+        return False
+    for n in sorted((n for n in names if n), key=len, reverse=True):
+        s = re.sub(re.escape(n), "", s, flags=re.I)
+    return not re.sub(r"[\W_]", "", _CLOSE_WORDS.sub("", s))
+
+
+def closed_problem(subtask: str, names: list[str], windows: list[dict]) -> str | None:
+    """"done" for "<app> is closed" while a window of that app is still open: checked by the program, not
+    seen by the model. Measured (accept A15, 3/3): the close click brought WeChat to the front; next
+    step Notepad was in front again, but the model read the history ("now in front: 微信") and said
+    "Notepad is already closed" - it was still open."""
+    if not only_closed(subtask, names):
+        return None
+    left = next((w for w in windows if app_in_front(names, w)), None)
+    return (f"{subtask!r} is not reached: the window {left.get('title')!r} is still open. Close it (bring it "
+            f"to the front first if needed); the program checks the open windows") if left else None
 
 
 def app_in_front(names: list[str], window: dict | None) -> bool:
@@ -464,8 +506,12 @@ class Agent:
                 problem = problem or (document_problem(task, d, p, sp.marks) if d.ok else None)
                 problem = problem or (self._file_again(d) if d.ok else None)
                 part = self.parts[current] if current < len(self.parts) else None
-                problem = problem or (wrong_app_problem(part.app, self._app_words(part.app), p.window)
-                                      if d.ok and part and d.terminal in ("done", "subtask_done") else None)
+                if d.ok and part and d.terminal in ("done", "subtask_done"):
+                    words = self._app_words(part.app)
+                    # "<app> is closed": its window cannot be in front - the open windows decide
+                    problem = problem or (closed_problem(plan[current], words, self.windows())
+                                          if part.app and only_closed(plan[current], words)
+                                          else wrong_app_problem(part.app, words, p.window))
                 d.note = (browser_adjust(d, p) or "") if d.ok and not problem else ""   # the user's pages stay
                 refused = adapter.check(d, p) if d.ok and not problem else None    # layer 2 (app)
                 refused = refused or (self._resend(d, adapter, p, typed_last) if d.ok and not problem else None)

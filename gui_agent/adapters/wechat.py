@@ -289,9 +289,12 @@ class WeChatAdapter(AppAdapter):
         text = task or ""
         for n in sorted(self.send_to, key=len, reverse=True):
             text = text.replace(n, "\u0001")
+        # "给微信的文件传输助手发送" - the app's name in front of the chat is not a recipient (measured:
+        # accept A09 refused 3/3 as "微信的\x01")
+        app = re.compile(r"^(?:" + "|".join(re.escape(w) for w in words) + r")\s*(?:里|上|中)?\s*的?\s*", re.I)
         for rx in _RECIPIENT:
             m = rx.search(text)
-            if m and m.group(1).strip() != "\u0001":
+            if m and app.sub("", m.group(1).strip()).strip() != "\u0001":
                 return (f"这个任务要在微信里给 {m.group(1).strip()!r} 发消息，但只允许发给："
                         f"{' / '.join(self.send_to)}（config apps.微信.send_to）。没有做任何操作。")
         return None

@@ -15,6 +15,7 @@ have clicked 关闭; looking at what is under the point and comparing names refu
 from __future__ import annotations
 
 import ntpath
+import re
 
 from dataclasses import dataclass, field
 
@@ -118,6 +119,17 @@ def _xy_of(obj: dict):
 # "你好.txtnote_3803.txt". A document (Notepad's text area) keeps its text: no Ctrl+A there.
 FIELD_ROLES = {"Edit", "ComboBox"}
 SINGLE_LINE_MAX_H = 80                                # screenshot px; a text area is far taller
+# A file name the OCR read, typed on = the Save dialog's name box: measured (accept A02/A19, 4 runs) the
+# box came as OCR text "季度报告初稿.txt", no UIA field in the marks -> click + type inserted the new
+# name in the middle: "季度报告报告_2453初稿.txt". Replaced like a field.
+_FILE_NAME = re.compile(r"^[^\\/:*?\"<>|\s][^\\/:*?\"<>|]*\.[A-Za-z][A-Za-z0-9]{0,4}$")
+
+
+def _in_document(m: Mark, marks: list[Mark]) -> bool:
+    """OCR text inside a document (Notepad's text area): a line of it, never replaced (Ctrl+A would
+    select the whole document)."""
+    x, y = m.center
+    return any(k.role == "Document" and k.bbox.x1 <= x < k.bbox.x2 and k.bbox.y1 <= y < k.bbox.y2 for k in marks)
 
 
 def _key(name: str) -> str:
@@ -192,7 +204,9 @@ def validate_reply(text: str, marks: list[Mark], perception: PerceptionResult, a
             if d.kind in ("type", "fill"):
                 m = field_for(m, marks)
             d.mark, d.target, d.point = m.id, m.text, m.center
-            d.single_line = m.role in FIELD_ROLES and m.bbox.height <= SINGLE_LINE_MAX_H
+            d.single_line = ((m.role in FIELD_ROLES or (m.kind == "ocr" and _FILE_NAME.match(m.text.strip())
+                                                         and not _in_document(m, marks)))
+                             and m.bbox.height <= SINGLE_LINE_MAX_H)
             d.under, d.verified = f"[{m.role}] {m.text}".strip(), True
         elif xy is not None:
             d.target = str(obj.get("target") or "").strip()

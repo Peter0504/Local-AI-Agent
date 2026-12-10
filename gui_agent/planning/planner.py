@@ -102,6 +102,7 @@ checked. Part types:
   app = the application it happens in, one of: {apps} - or "".
 Rules:
 - One part per file and per chat: "把 a.pdf 发给 A 和 B" = two send_file parts.
+- A text message ("发送：下午开会", "发一条“明天交周报”") is generic, NOT send_file: send_file only sends a FILE.
 - Opening search results is a generic part right after the web_search (app ""): its goal says how many
   results are open, e.g. "前两个搜索结果已在新标签页打开".
 - No extra parts (no settings, no checking, no closing) unless the task asks for them.
@@ -174,6 +175,22 @@ def _link_summaries(parts: list[Part]) -> list[Part]:
     return parts
 
 
+_FILE_WORDS = re.compile(r"文件|附件|文档|图片|照片|表格|\b(?:file|attachment|document|pdf|docx?|xlsx?|pptx?)\b", re.I)
+_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,5}$")
+
+
+def _text_messages(parts: list[Part], task: str) -> list[Part]:
+    """send_file sends a FILE. A text message planned as send_file -> generic (the model types it).
+    Measured (accept A09-A11, 7 runs): "发过“明天交周报9265”就不用了" -> send_file '明天交周报 9265' ->
+    "no file" - the message was never sent. A file has an extension, or the task says it is one
+    ("文件传输助手" is a chat, not a file word)."""
+    file_word = _FILE_WORDS.search((task or "").replace("文件传输助手", ""))
+    for p in parts:
+        if p.type == "send_file" and not _EXTENSION.search(p.file.strip()) and not file_word:
+            p.type, p.file = "generic", ""
+    return parts
+
+
 def plan_parts(vlm, task: str, apps: list[str]) -> tuple[list[Part], bool, str | None]:
     """(parts, must_act, error). must_act: must the action happen in THIS run (True, the default) or is
     an already-reached state enough (False)? On any failure: the task itself as ONE generic part,
@@ -192,5 +209,5 @@ def plan_parts(vlm, task: str, apps: list[str]) -> tuple[list[Part], bool, str |
         return fallback, not looks_conditional(task), f"no parts in reply: {r.text.strip()[:120]!r}"
     # a conditional phrasing decides (rule); otherwise the model - and only an explicit false = "state"
     must_act = False if looks_conditional(task) else obj.get("must_act") is not False
-    parts = _link_summaries(_expand([p for p in (_part(x) for x in raw) if p]))
+    parts = _text_messages(_link_summaries(_expand([p for p in (_part(x) for x in raw) if p])), task)
     return (parts, must_act, None) if parts else (fallback, not looks_conditional(task), "empty plan")
