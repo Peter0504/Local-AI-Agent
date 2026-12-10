@@ -572,10 +572,16 @@ class Agent:
                 part = self.parts[current] if current < len(self.parts) else None
                 words = self._app_words(part.app) if part else []
                 closing = bool(part and part.app and only_closed(plan[current], words))
-                # a FILE subtask is decided by the file (saved / the window in front), not by the screenshot
-                proof = (file_evidence(goal_files(plan[current], part.file), p.window, self._file_roots(),
-                                       self._started, plan[current])
-                         if d.ok and part and not closing and d.terminal in ("done", "subtask_done") else None)
+                # decided by the program, not by the screenshot: a FILE subtask by the file (saved / its window
+                # in front), "<app> is closed" by the open windows. Measured (accept 43a458f, A19 2/2): Notepad
+                # closed, "done" - refused as "'归档说明_8536', the text you typed last, is NOT on the screen";
+                # the text left with the window. The model opened Notepad again, 14 and 18 steps.
+                proof = None
+                if d.ok and part and d.terminal in ("done", "subtask_done"):
+                    proof = ((None if closed_problem(plan[current], words, self.windows()) else
+                              f"no {part.app} window is open") if closing else
+                             file_evidence(goal_files(plan[current], part.file), p.window, self._file_roots(),
+                                           self._started, plan[current]))
                 problem = claim_problem(p, None if proof else typed_last, task, must_act) if d.ok and final else None
                 problem = problem or (document_problem(task, d, p, sp.marks) if d.ok else None)
                 problem = problem or (self._file_again(d) if d.ok else None)
