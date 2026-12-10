@@ -69,6 +69,7 @@ class _Pending:
     before: object                  # PerceptionResult the action was decided on
     results: list = field(default_factory=list)
     sent_text: str | None = None    # a chat send: the message it should have sent (verify_send)
+    windows: list | None = None     # open windows when the step was decided (None = not known)
 
 
 def describe(d: Decision) -> str:
@@ -220,6 +221,57 @@ def app_in_front(names: list[str], window: dict | None) -> bool:
     return any(x and x.lower() in front for x in names)
 
 
+# a file name in a goal: "桌面文件'归档说明_9844.txt'已创建" -> 归档说明_9844.txt (the extension starts with a letter)
+_GOAL_FILE = re.compile(r"[^\s'\"“”‘’「」《》<>|:*?/\\，。、；：]+\.[A-Za-z][A-Za-z0-9]{0,4}(?![A-Za-z0-9])")
+
+
+def goal_files(goal: str, file: str = "") -> list[str]:
+    """The file names a subtask is about: its part's file, then every 'name.ext' in its goal text."""
+    names = [file.strip()] if (file or "").strip() else []
+    return names + [m for m in _GOAL_FILE.findall(goal or "") if m not in names]
+
+
+def saved_since(names: list[str], folders: list[str], since: float, goal: str = "") -> str | None:
+    """Path of a file with one of these names written at/after `since` (this run), directly in one of
+    the folders or one level below. When the goal names one of those sub-folders ("保存到文件夹 资料_1"),
+    only that sub-folder counts - the same name elsewhere is not the goal."""
+    import os
+
+    for root in dict.fromkeys(f for f in folders if f):
+        if not os.path.isdir(root):
+            continue
+        try:
+            subs = [os.path.join(root, d) for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))]
+        except OSError:
+            subs = []
+        named = [s for s in subs if os.path.basename(s) in (goal or "")]
+        for d in named or [root, *subs]:
+            for n in names:
+                path = os.path.join(d, n)
+                if os.path.isfile(path) and os.path.getmtime(path) >= since - 1:
+                    return path
+    return None
+
+
+def file_evidence(names: list[str], window: dict | None, folders: list[str], since: float,
+                  goal: str = "") -> str | None:
+    """Program evidence that a FILE subtask is reached, whatever window is in front now: the window in
+    front IS that file ("项目说明_1.txt - Notepad"; not File Explorer - its title also holds a search
+    text), or the file was saved during this run. Measured (accept 1b476c1): A19 2/3 - the file was
+    saved and Notepad closed with close_app, but "the text you typed last is not on the screen" and
+    "this part is in 记事本, bring it to the front" refused the true completion and made the model
+    open Notepad again; A16 1/3 - the file open in Notepad, refused as "this part is in 文件资源管理器"."""
+    import os
+
+    title = (window or {}).get("title") or ""
+    if ((window or {}).get("process") or "").lower() != "explorer.exe":
+        for n in names:
+            if re.search(r"(?:^|[\s*\\/>])" + re.escape(n) + r"(?=\s|$)", title, re.I):
+                return f"the window {title!r} is {n!r}"
+    path = saved_since(names, folders, since, goal) if names else None
+    return f"{os.path.basename(path)!r} was saved during this run" if path else None
+
+
 def wrong_app_problem(app: str, names: list[str], window: dict | None) -> str | None:
     """"done" for a part that happens in `app` while another window is in front: nothing on that
     screenshot can show it. Measured: on "搜索栏中输入了…并显示了搜索结果列表" (Chrome) the model looked
@@ -236,13 +288,15 @@ def _occurrences(texts: list[str], s: str) -> int:
     return sum("".join(t.split()).lower().count(s) for t in texts) if s else 0
 
 
-def observe(pending: _Pending, after, change_threshold: float = 0.002) -> str:
-    """What the last step visibly did - checked by the program, not claimed by the model."""
+def observe(pending: _Pending, after, change_threshold: float = 0.002, windows: list | None = None) -> str:
+    """What the last step visibly did - checked by the program, not claimed by the model.
+    windows: the open windows now; with pending.windows they say which window this step CLOSED."""
     bad = [r for r in pending.results if not r.success]
     if bad:
         r = bad[0]
         return ("BLOCKED: " if r.blocked else "FAILED: ") + (r.error or "unknown error")
     d, before = pending.decision, pending.before
+    closed = closed_windows(pending.windows, windows)
     if d.kind == "open_app":
         # verified on THIS step's perception, not taken from the launcher's word: is the window the
         # agent now looks at really that app (same program)? In a browser: which page is it on?
@@ -267,7 +321,7 @@ def observe(pending: _Pending, after, change_threshold: float = 0.002) -> str:
         # + the window evidence (measured: a search typed with Enter changed the title to
         # "SEARCH_RESULT: 苹果", but the result only said "OK: '苹果' is now visible" - the model then
         # clicked 搜索 and Reload and lost the result page)
-        win = [e for e in _evidence(before, after) if not e.startswith("new on screen")]
+        win = [e for e in _evidence(before, after, closed=closed) if not e.startswith("new on screen")]
         tail = "".join("; " + e for e in win)
         n_before, n_after = _occurrences(before.all_text(), typed), _occurrences(after.all_text(), typed)
         if typed and n_after > n_before:
@@ -288,7 +342,7 @@ def observe(pending: _Pending, after, change_threshold: float = 0.002) -> str:
     # Evidence first, pixels last. Measured: a search turned "（尚未搜索）" into "搜索结果：苹果" and
     # changed the page title, but < 0.2 % of the pixels -> "NO visible change", and the model
     # kept pressing Enter for 7 steps although the search had worked.
-    evidence = _evidence(before, after)
+    evidence = _evidence(before, after, closed=closed)
     if evidence:
         return "; ".join(evidence)
     if before.image.size != after.image.size:
@@ -297,10 +351,22 @@ def observe(pending: _Pending, after, change_threshold: float = 0.002) -> str:
     return "the screen changed (no new text, same window title)" if ratio >= change_threshold else "NO visible change"
 
 
-def _evidence(before, after, max_new: int = 3) -> list[str]:
-    """Concrete changes the program can state: another program's window is now in front, the window
-    title changed, new text appeared (OCR + UIA, texts that were not there before)."""
-    out = []
+def closed_windows(before: list | None, after: list | None) -> list[dict]:
+    """Windows open before a step and gone after it (by handle, else by title + process)."""
+    if before is None or after is None:
+        return []
+    key = lambda w: w.get("hwnd") or (w.get("title"), (w.get("process") or "").lower())  # noqa: E731
+    now = {key(w) for w in after}
+    return [w for w in before if key(w) not in now]
+
+
+def _evidence(before, after, max_new: int = 3, closed: list | None = None) -> list[str]:
+    """Concrete changes the program can state: a window was CLOSED, another program's window is now in
+    front, the window title changed, new text appeared (OCR + UIA, texts that were not there before).
+    Closed first - a vanished window shows on no screenshot. Measured (accept A15, 3/3): the close click
+    worked, the result only said "now in front: '微信'", the model took it for a failure and opened
+    Notepad again."""
+    out = [f"CLOSED: {w.get('title')!r} is no longer open" for w in closed or []]
     bw, aw = before.window or {}, after.window or {}
     if aw and bw and (aw.get("process") or "").lower() != (bw.get("process") or "").lower():
         out.append(f"now in front: {aw.get('title')!r} ({aw.get('process')})")
@@ -459,6 +525,7 @@ class Agent:
         self._attached: str | None = None             # file name of the last attach_file (its send = that name)
         self.parts: list[Part] = []                   # the current run's plan
         self.summary_check: dict = {}                 # last summarize part: page size, grounded share
+        self._started = time.time()                   # wall clock of the run's start: files saved since then
 
     def _warm(self) -> float | None:
         """The model loaded BEFORE the planner's call (vlm.warm). A loading model is not a planning
@@ -502,16 +569,24 @@ class Agent:
             else:
                 d = validate_reply(text, sp.marks, p, self.apps, self.guard, self.coords, self.system)
                 final = d.terminal == "done" or (d.terminal == "subtask_done" and current >= len(plan) - 1)
-                problem = claim_problem(p, typed_last, task, must_act) if d.ok and final else None
+                part = self.parts[current] if current < len(self.parts) else None
+                words = self._app_words(part.app) if part else []
+                closing = bool(part and part.app and only_closed(plan[current], words))
+                # a FILE subtask is decided by the file (saved / the window in front), not by the screenshot
+                proof = (file_evidence(goal_files(plan[current], part.file), p.window, self._file_roots(),
+                                       self._started, plan[current])
+                         if d.ok and part and not closing and d.terminal in ("done", "subtask_done") else None)
+                problem = claim_problem(p, None if proof else typed_last, task, must_act) if d.ok and final else None
                 problem = problem or (document_problem(task, d, p, sp.marks) if d.ok else None)
                 problem = problem or (self._file_again(d) if d.ok else None)
-                part = self.parts[current] if current < len(self.parts) else None
-                if d.ok and part and d.terminal in ("done", "subtask_done"):
-                    words = self._app_words(part.app)
+                if d.ok and part and d.terminal in ("done", "subtask_done") and not proof:
                     # "<app> is closed": its window cannot be in front - the open windows decide
-                    problem = problem or (closed_problem(plan[current], words, self.windows())
-                                          if part.app and only_closed(plan[current], words)
+                    problem = problem or (closed_problem(plan[current], words, self.windows()) if closing
                                           else wrong_app_problem(part.app, words, p.window))
+                if d.ok and d.terminal == "done":       # "done" skips the later subtasks: a "closed" one is checked
+                    problem = problem or self._later_closed(plan, current)
+                if proof and not problem:
+                    self.out(f"         (accepted on the program's evidence: {proof})")
                 d.note = (browser_adjust(d, p) or "") if d.ok and not problem else ""   # the user's pages stay
                 refused = adapter.check(d, p) if d.ok and not problem else None    # layer 2 (app)
                 refused = refused or (self._resend(d, adapter, p, typed_last) if d.ok and not problem else None)
@@ -541,6 +616,7 @@ class Agent:
 
     def _run(self, task: str) -> AgentResult:
         t_start = time.perf_counter()
+        self._started = time.time()
         res = AgentResult("running", task=task, session_dir=getattr(self.session, "dir", None))
         warm_s = self._warm()
         parts, res.must_act, err = plan_parts(self.vlm, task, self.app_names)
@@ -578,11 +654,12 @@ class Agent:
                 t0 = time.perf_counter()
                 p = self.perceive(f"agent_{n:02d}", self.focus())
                 t_perceive = time.perf_counter() - t0
+                wins = self.windows()                     # CLOSED windows: compared with the next step
                 # written BEFORE the model call: if a run ever hangs, the log shows on which side
                 self._log("agent_perceived", n=n, image=p.image_path, ui_stats=p.ui_stats,
                           ocr_items=len(p.ocr_items), perceive_s=round(t_perceive, 2))
                 if pending is not None:                                       # effect of the previous step
-                    result, chat = observe(pending, p, self.change_threshold), None
+                    result, chat = observe(pending, p, self.change_threshold, wins), None
                     if pending.sent_text and not result.startswith(("FAILED", "BLOCKED")):
                         adapter = for_process(self.adapters, (pending.before.window or {}).get("process"))
                         line, chat = verify_send(adapter, pending.before, p, pending.sent_text)
@@ -700,13 +777,28 @@ class Agent:
                 if d.kind == "attach_file" and d.target and all(r.success for r in results):
                     self._attached = ntpath.basename(d.target)
                 pending = _Pending(describe(d) + (f" ({d.note})" if getattr(d, "note", "") else ""), d.expected, d, p, results,
-                                   sent_text=send_text(d, adapter_now, p, typed_last, self._attached))
+                                   sent_text=send_text(d, adapter_now, p, typed_last, self._attached), windows=wins)
                 self.sleep(self.settle)
             else:
                 res.status, res.message = "max_steps", f"not finished after {self.max_steps} steps"
         except KeyboardInterrupt:
             res.status, res.message = "user_stopped", "Ctrl+C"
         return self._end(res, t_start, res.status, res.message)
+
+    def _file_roots(self) -> list[str]:
+        """Where a saved file is looked for: the known folders (Desktop ...) and the open_file roots."""
+        return [*self.folders.values(), *((self.system or {}).get("roots") or [])]
+
+    def _later_closed(self, plan: list[str], current: int) -> str | None:
+        """A final "done" given before the last subtask: a later "<app> is closed" subtask is still checked
+        against the open windows (it would otherwise pass unchecked with the earlier one)."""
+        for j in range(current + 1, min(len(plan), len(self.parts))):
+            words = self._app_words(self.parts[j].app)
+            if self.parts[j].app and only_closed(plan[j], words):
+                problem = closed_problem(plan[j], words, self.windows())
+                if problem:
+                    return problem
+        return None
 
     def _file_again(self, d) -> str | None:
         """attach_file of a file THIS run already sent: refused. "再发一次" means once more than before

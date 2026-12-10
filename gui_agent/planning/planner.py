@@ -191,6 +191,34 @@ def _text_messages(parts: list[Part], task: str) -> list[Part]:
     return parts
 
 
+# words in a task that ask for a file type: an extension the task does not ask for is the planner's guess
+_TYPE_WORDS = {"doc": r"word|docx?", "docx": r"word|docx?", "xls": r"excel|xlsx?|表格", "xlsx": r"excel|xlsx?|表格",
+               "ppt": r"ppt|pptx?|powerpoint|幻灯片", "pptx": r"ppt|pptx?|powerpoint|幻灯片", "csv": r"csv",
+               "pdf": r"pdf", "txt": r"txt|文本|记事本|notepad", "md": r"markdown|\bmd\b"}
+_NAME_EXT = re.compile(r"([^\s'\"“”‘’「」《》<>|:*?/\\，。、；：]+)\.([A-Za-z][A-Za-z0-9]{0,4})(?![A-Za-z0-9])")
+_NOTEPAD = re.compile(r"记事本|notepad", re.I)
+
+
+def _invented_extensions(parts: list[Part], task: str) -> list[Part]:
+    """A file name the task gives WITHOUT a type keeps none the planner made up. Measured (accept A20,
+    3/3): "用记事本……保存到这个文件夹里，文件名叫目录" -> file '目录.docx' (Notepad writes .txt; the check
+    wanted 目录.txt). Written with 记事本 -> '.txt'; otherwise the name is left without an extension."""
+    def fix(text: str) -> str:
+        def one(m):
+            stem, ext = m.group(1), m.group(2)
+            if m.group(0) in task or stem not in task:          # the task's own name, or not a task name
+                return m.group(0)
+            if re.search(_TYPE_WORDS.get(ext.lower(), re.escape(ext)), task, re.I) and ext.lower() != "txt":
+                return m.group(0)                               # the task asks for this type
+            return stem + ".txt" if _NOTEPAD.search(task) else stem
+        return _NAME_EXT.sub(one, text or "")
+
+    for p in parts:
+        if p.type in ("generic", "summarize"):
+            p.goal, p.file = fix(p.goal), fix(p.file)
+    return parts
+
+
 def plan_parts(vlm, task: str, apps: list[str]) -> tuple[list[Part], bool, str | None]:
     """(parts, must_act, error). must_act: must the action happen in THIS run (True, the default) or is
     an already-reached state enough (False)? On any failure: the task itself as ONE generic part,
@@ -209,5 +237,5 @@ def plan_parts(vlm, task: str, apps: list[str]) -> tuple[list[Part], bool, str |
         return fallback, not looks_conditional(task), f"no parts in reply: {r.text.strip()[:120]!r}"
     # a conditional phrasing decides (rule); otherwise the model - and only an explicit false = "state"
     must_act = False if looks_conditional(task) else obj.get("must_act") is not False
-    parts = _text_messages(_link_summaries(_expand([p for p in (_part(x) for x in raw) if p])), task)
+    parts = _invented_extensions(_text_messages(_link_summaries(_expand([p for p in (_part(x) for x in raw) if p])), task), task)
     return (parts, must_act, None) if parts else (fallback, not looks_conditional(task), "empty plan")
