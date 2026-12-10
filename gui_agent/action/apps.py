@@ -113,7 +113,6 @@ def _downloads_folder() -> str | None:
     import ctypes
     import os
     import uuid
-    from ctypes import wintypes
 
     guid = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID("374DE290-123F-4565-9164-39C4925E467B").bytes_le)
     out = ctypes.c_wchar_p()

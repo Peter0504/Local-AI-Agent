@@ -98,7 +98,7 @@ def detect_shapes(image: Image.Image, min_w: int = 24, min_h: int = 14, max_h: i
     edges = cv2.Canny(grey, 30, 120)
     edges = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1)
     contours, _ = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-    h_img, w_img = grey.shape
+    w_img = grey.shape[1]
     boxes = []
     for c in contours:
         x, y, w, h = cv2.boundingRect(c)
@@ -212,14 +212,3 @@ def marks_prompt_text(marks: list[Mark]) -> str:
         return head + (f' = "{m.value[:60]}"' if m.value else "")
 
     return "\n".join(line(m) for m in marks)
-
-
-def mark_action(marks, mark_id, action: str = "click") -> dict:
-    """The model said "7" -> an executor action at mark 7's centre (screenshot pixels)."""
-    by_id = marks if isinstance(marks, dict) else {m.id: m for m in marks}
-    try:
-        m = by_id[int(mark_id)]
-    except (KeyError, TypeError, ValueError):
-        raise ValueError(f"no mark {mark_id!r}; valid: 1..{len(by_id)}") from None
-    x, y = m.center
-    return {"action": action, "x": x, "y": y, "reason": f"mark {m.id} [{m.role}] {m.text}".strip()}

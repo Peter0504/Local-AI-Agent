@@ -3,6 +3,9 @@
 OCR libraries download weights on first use. On an intranet machine that must
 fail closed, so we pre-stage weights and disable downloads.
 
+**RapidOCR (the default engine since Week 3) needs nothing here**: its models are inside the
+`rapidocr` wheel. This page is only for the EasyOCR / PaddleOCR engines of the Week 1 comparison.
+
 ## One command (run once, online)
 ```bash
 python scripts/download_ocr_models.py                 # every installed engine

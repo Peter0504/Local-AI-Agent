@@ -13,7 +13,8 @@ rem   run integration [--repeat 3]     perception <-> action integration test
 rem   run vlm-check --app Notepad      local model: does it point at the right control?
 rem   run agent open Notepad and type hello   the agent: any natural-language task (really acts)
 rem   run agent                        interactive: type tasks one after another, say if each worked
-rem   run eval [--repeat 3]            agent evaluation: evals/tasks.yaml, ground truth, history
+rem   run eval [--repeat 3]            DEBUG evaluation: evals/tasks.yaml, ground truth, history
+rem   run accept                       ACCEPTANCE: evals/accept.yaml, 20 fixed tasks x 3, committed code only
 rem   run explain runs\session_...    what each step saw / clicked (scripts\explain_session.py)
 rem   run cli som --app Notepad       numbered marks the model will see (Set-of-Marks)
 rem   run cli ocr                      python -m gui_agent.cli ...
@@ -56,6 +57,7 @@ if /i "%CMD%"=="integration" ( "%PY%" scripts\integration_test.py %ARGS% & goto 
 if /i "%CMD%"=="vlm-check" ( "%PY%" scripts\vlm_check.py %ARGS% & goto end )
 if /i "%CMD%"=="agent"   ( "%PY%" -m gui_agent.cli agent %ARGS% & goto end )
 if /i "%CMD%"=="eval"    ( "%PY%" evals\run_eval.py %ARGS% & goto end )
+if /i "%CMD%"=="accept"  ( "%PY%" evals\run_eval.py --accept %ARGS% & goto end )
 if /i "%CMD%"=="explain" ( "%PY%" scripts\explain_session.py %ARGS% & goto end )
 "%PY%" %*
 :end

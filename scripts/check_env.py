@@ -7,12 +7,13 @@ print(f"Python {sys.version.split()[0]} on {platform.system()} {platform.release
 ok = True
 for mod, why in [("mss", "screenshot"), ("PIL", "images"), ("numpy", "arrays"), ("cv2", "image ops"),
                  ("yaml", "config"), ("pyautogui", "mouse/keyboard"), ("pynput", "unicode typing"),
-                 ("easyocr", "OCR option A"), ("paddleocr", "OCR option B"), ("torch", "VLM (week 2)")]:
+                 ("rapidocr", "OCR"), ("onnxruntime", "OCR runtime"), ("langchain_ollama", "local model"),
+                 ("easyocr", "OCR, comparison only"), ("paddleocr", "OCR, comparison only")]:
     try:
         m = importlib.import_module(mod)
         print(f"  OK   {mod:<10} {getattr(m, '__version__', '')}  ({why})")
     except Exception as e:
-        optional = mod in ("easyocr", "paddleocr", "torch")
+        optional = mod in ("easyocr", "paddleocr")
         ok &= optional
         print(f"  {'--  ' if optional else 'FAIL'} {mod:<10} {type(e).__name__}: {e}  ({why})")
 

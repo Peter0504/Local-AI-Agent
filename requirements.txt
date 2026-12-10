@@ -1,26 +1,27 @@
-# ---- Week 1: perception + action (all local, no cloud API) ----
-mss>=9.0              # fast cross-platform screenshot (FR-001)
+# Local desktop GUI agent - every model runs on this machine (NFR-001), no cloud API.
+# Install:  py -3.13 -m venv .venv  &&  .venv\Scripts\pip install -r requirements.txt
+# Intranet: see README "内网部署" (pip download on a connected PC -> pip install --no-index).
+
+# ---- perception + action (Week 1) ----
+mss>=9.0              # screenshots (FR-001)
 Pillow>=10.0
 numpy>=1.24
-opencv-python>=4.8    # drawing boxes / image diff (use opencv-python-headless on servers)
+opencv-python>=4.8    # boxes / image difference / Set-of-Marks shapes
 PyAutoGUI>=0.9.54     # mouse / keyboard (FR-101, FR-102)
-pynput>=1.7           # unicode text input fallback (Chinese typing)
+pynput>=1.7           # keyboard fallback
 PyYAML>=6.0
-uiautomation>=2.0; sys_platform == "win32"   # UI element tree (ground truth + perception)
+uiautomation>=2.0; sys_platform == "win32"   # UI Automation tree (second perception source)
 
-# ---- OCR: install ONE of these (FR-002) ----
-easyocr>=1.7          # pulls torch; models must be pre-downloaded for intranet use
-# PaddleOCR (optional, ocr.engine: paddleocr). Checked: paddlepaddle==3.3.1 + paddleocr==3.7.0 have
-# Windows / Python 3.13 wheels and match gui_agent/perception/ocr.py. They pull opencv-contrib-python,
-# which clashes with opencv-python (both are "cv2") -> try them in a separate venv first (.venv-paddle).
-# paddlepaddle==3.3.1
-# paddleocr==3.7.0
-# RapidOCR (ocr.engine: rapidocr) - the same PP-OCR models on onnxruntime, no Paddle framework; models are
-# inside the wheel (offline), uses opencv-python-headless like EasyOCR (no cv2 clash). Checked: Win/Py3.13.
-# rapidocr==3.10.0
-# onnxruntime
+# ---- OCR (FR-002): RapidOCR = PP-OCR models on onnxruntime, models inside the wheel (offline) ----
+rapidocr==3.10.0
+onnxruntime           # CPU. GPU: replace with onnxruntime-directml and set ocr.rapid_dml: true
+# Other engines (ocr.engine), only for the Week 1 comparison - not needed to run the agent:
+# easyocr>=1.7        # pulls torch; models via scripts/download_ocr_models.py
+# paddlepaddle==3.3.1 + paddleocr==3.7.0 - pull opencv-contrib-python (clashes with opencv-python):
+#                       separate venv .venv-paddle (runp.bat)
 
-# ---- dev ----
-pytest>=7.0
-# Week 2: local multimodal model (Ollama) through LangChain (FR-202)
+# ---- local model (Week 2): Ollama through LangChain (FR-202) ----
 langchain-ollama>=1.0
+
+# ---- tests ----
+pytest>=7.0

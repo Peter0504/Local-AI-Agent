@@ -108,6 +108,9 @@ def page_address(p) -> str | None:
 
 _SEARCH_PAGE = re.compile(r"(google\.[a-z.]+/search|bing\.com/search|baidu\.com/s\b|search\.yahoo\.com/search|"
                           r"duckduckgo\.com/\?)", re.I)
+# A site that asks a PERSON to prove they are one: only the user can pass it -> needs_user, not a failure.
+# Measured: Baidu answered the search address with the window "百度安全验证 - Google Chrome".
+_VERIFY_PAGE = re.compile(r"安全验证|人机验证|验证码|captcha", re.I)
 _NEW_TAB = re.compile(r"^(chrome|edge)://newtab|^about:blank", re.I)
 
 
@@ -413,6 +416,21 @@ class Agent:
         self.done: list[dict] = []                    # this run: what the PROGRAM confirmed (sent messages)
         self._attached: str | None = None             # file name of the last attach_file (its send = that name)
         self.parts: list[Part] = []                   # the current run's plan
+        self.summary_check: dict = {}                 # last summarize part: page size, grounded share
+
+    def _warm(self) -> float | None:
+        """The model loaded BEFORE the planner's call (vlm.warm). A loading model is not a planning
+        failure; if Ollama is down, the planner call says so itself."""
+        warm = getattr(self.vlm, "warm", None)
+        if not warm:
+            return None
+        try:
+            s = warm()
+        except Exception:  # noqa: BLE001
+            return None
+        if s > 3:
+            self.out(f"(model loaded: {s:.0f} s)")
+        return round(s, 2)
 
     def _log(self, kind, **data):
         if self.session:
@@ -478,6 +496,7 @@ class Agent:
     def _run(self, task: str) -> AgentResult:
         t_start = time.perf_counter()
         res = AgentResult("running", task=task, session_dir=getattr(self.session, "dir", None))
+        warm_s = self._warm()
         parts, res.must_act, err = plan_parts(self.vlm, task, self.app_names)
         self.parts = res.parts = self._settle(parts)
         res.plan = [x.goal for x in parts]
@@ -486,7 +505,7 @@ class Agent:
         for i, x in enumerate(parts, 1):
             self.out(f"  {i}. {x.label()}")
         self._log("agent_start", task=task, plan=res.plan, parts=[x.__dict__ for x in parts],
-                  must_act=res.must_act, plan_error=err)
+                  must_act=res.must_act, plan_error=err, model_warm_s=warm_s)
         if err and self._unreachable():
             return self._end(res, t_start, "model_unreachable", self._unreachable())
         wx = self._wechat()
@@ -708,9 +727,25 @@ class Agent:
                 res.status, res.message = "send_failed", msg
                 return current, True
             return self._next_part(res, current, "the program confirmed the file")
+        if part.type == "summarize":
+            self.summary_check = {}
+            kind, msg, path = self._summarize(part, p, n)
+            self._log("summarize", n=n, query=part.query, outcome=kind, file=path, message=msg, **self.summary_check)
+            res.history.append(StepLog(f"summarize {part.query!r} (by the program)", "", msg))
+            self.out(f"         -> {msg}")
+            if kind == "failed":
+                res.status, res.message = "summary_failed", msg
+                return current, True
+            self.done.append({"kind": "summary", "text": part.query, "chat": "", "step": n,
+                              "line": f"summarized the results for {part.query!r} into {path} (step {n})"})
+            return self._next_part(res, current, "the program saved the summary")
         kind, msg, app = self._web_search(part, p, n)
+        self._log("web_search", n=n, query=part.query, engine=part.engine, outcome=kind, message=msg)
         res.history.append(StepLog(f"web_search {part.query!r} (by the program)", "", msg))
         self.out(f"         -> {msg}")
+        if kind == "verify":
+            res.status, res.message = "needs_user", msg
+            return current, True
         if kind == "failed":
             res.status, res.message = "search_failed", msg
             return current, True
@@ -756,7 +791,8 @@ class Agent:
         """The search page opened as a web address (a NEW tab of the default browser - the user's pages
         stay; no address bar, no search box, no default engine: measured, the address bar searched with
         Yahoo, a click on a suggestion changed the words). Checked: a window of an allowed app comes to
-        the front showing the query (title) or the search address. -> (done | failed, message, app)."""
+        the front showing the query (title) or the search address; a verification page (captcha) -> verify:
+        only the user can pass it. -> (done | verify | failed, message, app)."""
         from urllib.parse import quote_plus
 
         engine = part.engine if part.engine in self.SEARCH_URLS else (self.system or {}).get("search_engine", "google")
@@ -776,8 +812,67 @@ class Agent:
                 app = next((nm for nm, aliases in self.apps if app_in_front([nm, *aliases], q.window)), "")
                 return "done", (f"SEARCHED: {engine} for {part.query!r} - the results page is open in a NEW tab "
                                 f"(checked by the program)"), app
+            if _VERIFY_PAGE.search(title):
+                return "verify", (f"NOT searched: {engine} asks for a human check (window {title!r}) - please pass "
+                                  f"it in the browser, then run the task again"), ""
         return "failed", (f"NOT searched: opened the {engine} search for {part.query!r}, but no results page came "
                           f"to the front (window {(q.window or {}).get('title')!r})"), ""
+
+    def _summarize(self, part: Part, p, n) -> tuple[str, str, str]:
+        """The results page in front -> its text (OCR + UIA) -> the model writes the summary (text only,
+        no screenshot) -> saved as a NEW .txt (never over an existing file) in system.summary_folder or
+        the Desktop -> opened. Checked: the file holds the summary; its window comes to the front.
+        -> (done | failed, message, path)."""
+        import os
+
+        from .planning.summarize import MIN_CHARS, SUMMARY_PROMPT, clean_summary, file_name, grounded, page_text
+
+        text = page_text(p)
+        if len(text) < MIN_CHARS:                      # the page may still be loading: one more look
+            p = self._look(n, "r")
+            text = page_text(p)
+        if len(text) < MIN_CHARS:
+            return "failed", (f"NOT summarized: the page in front ({(p.window or {}).get('title')!r}) shows "
+                              f"almost no text ({len(text)} characters)"), ""
+        try:
+            r = self.vlm.ask(SUMMARY_PROMPT.format(query=part.query, text=text), num_predict=600)
+        except Exception as e:  # noqa: BLE001  Ollama down, timeout - the run stops with the reason
+            return "failed", f"NOT summarized: model call failed - {type(e).__name__}: {e}", ""
+        summary = clean_summary(r.text)
+        if not summary:
+            return "failed", "NOT summarized: the model's answer was empty", ""
+        # what the model got, kept next to the log: the summary can be checked against it afterwards
+        self.summary_check = {"page_chars": len(text), "grounded": grounded(summary, text)}
+        if getattr(self.session, "dir", None):
+            page_file = os.path.join(self.session.dir, f"summary_page_{n:02d}.txt")
+            with open(page_file, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.summary_check["page_file"] = page_file
+        folder = (self.system or {}).get("summary_folder") or self.folders.get("Desktop")
+        if not folder or not os.path.isdir(folder):
+            return "failed", f"NOT summarized: no folder to save into ({folder!r})", ""
+        name = file_name(part.file, part.query)
+        path, i = os.path.join(folder, name), 2
+        while os.path.exists(path):                    # the user's file stays as it is
+            path, i = os.path.join(folder, f"{name[:-4]} ({i}).txt"), i + 1
+        body = f"搜索：{part.query}\n\n{summary}\n"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        with open(path, encoding="utf-8") as f:
+            if f.read() != body:
+                return "failed", f"NOT summarized: {os.path.basename(path)} does not hold what was written", path
+        lines, base = summary.count("\n") + 1, os.path.basename(path)
+        r2 = self.execute({"action": "open_path", "text": path}, p)
+        if r2.success:
+            stem = _nospace(base[:-4])
+            for i in range(4):
+                self.sleep(1.0)
+                q = self._look(n, f"o{i}")
+                if stem in _nospace((q.window or {}).get("title", "")):
+                    return "done", (f"SUMMARIZED: {lines} lines about {part.query!r} saved to {base} and opened "
+                                    f"(checked by the program)"), path
+        return "done", (f"SUMMARIZED: {lines} lines about {part.query!r} saved to {base} - but its window was not "
+                        f"seen in front ({r2.error or 'not found'})"), path
 
     def _send_file(self, task, target, p, n, chat=None, again=False):
         """Which chat, which file (the user chooses between several), then the chat adapter sends it
@@ -896,7 +991,8 @@ def system_limits(cfg: dict) -> dict:
             "attach_extensions": list(sys_cfg.get("attach_extensions") or sys_cfg.get("open_extensions") or []),
             "search_depth": int(sys_cfg.get("search_depth", 4)),
             "search_seconds": float(sys_cfg.get("search_seconds", 2.0)),
-            "search_engine": str(sys_cfg.get("search_engine") or "google").lower()}
+            "search_engine": str(sys_cfg.get("search_engine") or "google").lower(),
+            "summary_folder": str(sys_cfg.get("summary_folder") or "")}       # "" = the Desktop
 
 
 def build_agent(cfg: dict, out=print) -> Agent:

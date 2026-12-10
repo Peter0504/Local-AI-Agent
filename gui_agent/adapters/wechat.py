@@ -158,10 +158,6 @@ class WeChatAdapter(AppAdapter):
         named = [n for n in self.send_to if n in (task or "")]
         return named[0] if named else (self.send_to[0] if len(self.send_to) == 1 else None)
 
-    def task_words(self) -> list[str]:
-        """Words that make a task a WeChat task: the app's names and the allowed chats."""
-        return [w.lower() for w in ("微信", "WeChat", "Weixin", *(self.cfg.get("aliases") or []), *self.send_to)]
-
     def app_names(self) -> list[str]:
         """Names to open the app with (open_app; the allowed apps decide which one exists)."""
         return [*(self.cfg.get("aliases") or []), "微信", "WeChat"]

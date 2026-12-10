@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 from datetime import datetime
 
 from PIL import Image
@@ -93,26 +92,6 @@ class ScreenCapturer:
             raise RuntimeError("no active window found")
         img, info = self.capture(self.clip_region(win))
         return img, info, win["title"]
-
-    def capture_window(self, title_contains: str, timeout: float = 10.0, settle: float = 0.8):
-        """Wait for a window whose title contains `title_contains`, bring it to the front,
-        capture it. Returns (image, info, window dict) or raises TimeoutError. Windows only."""
-        from .window import activate_window, find_windows
-
-        deadline = time.time() + timeout
-        while True:
-            wins = find_windows(title_contains)
-            if wins:
-                break
-            if time.time() > deadline:
-                raise TimeoutError(f"no window with {title_contains!r} in its title after {timeout:.0f}s")
-            time.sleep(0.3)
-        win = max(wins, key=lambda w: w["width"] * w["height"])  # biggest match = main window
-        activate_window(win["hwnd"])
-        time.sleep(settle)  # let it repaint after coming to the front
-        win = next((w for w in find_windows(title_contains) if w["hwnd"] == win["hwnd"]), win)  # fresh rect
-        img, info = self.capture(self.clip_region(win))
-        return img, info, win
 
     def save(self, img: Image.Image, prefix: str = "shot", directory: str | None = None) -> str:
         directory = directory or self.save_dir or "runs"

@@ -3,6 +3,8 @@
 A part = ONE thing with a result the program can check, of a fixed type:
     send_file   a local file into a chat          the program does it all (adapter.send_file) - checked
     web_search  a web search                      the program opens the search page in a new tab - checked
+    summarize   a summary of the results in front the program reads the page, the model writes the
+                                                  summary (text only), the program saves + opens it - checked
     generic     anything else                     the model, step by step; goal = the state when done
 Why parts instead of one flat list of goal states (measured, own tasks): "send a file, then search,
 then open 2 links" became 4 goal states - the "open links" part did not fit in, and a file send moved
@@ -37,8 +39,8 @@ def looks_conditional(task: str) -> bool:
     """Does the instruction only ask for a STATE ("send it if not sent yet")?"""
     return any(p.search(task or "") for p in _CONDITIONAL)
 
-PART_TYPES = ("send_file", "web_search", "generic")
-PROGRAM_TYPES = ("send_file", "web_search")           # done by the program, no model step
+PART_TYPES = ("send_file", "web_search", "summarize", "generic")
+PROGRAM_TYPES = ("send_file", "web_search", "summarize")           # done by the program, no model step
 MAX_PARTS = 8
 
 
@@ -48,10 +50,10 @@ class Part:
     goal: str                 # shown in the plan: the state when this part is done
     app: str = ""             # the allowed app it happens in ("" = not known)
     chat: str = ""            # send_file
-    file: str = ""            # send_file
+    file: str = ""            # send_file: the file to send; summarize: the .txt to write ("" = "<query> 总结.txt")
     again: bool = False       # send_file: send even if it is already in the chat
     engine: str = ""          # web_search: google / bing / baidu ("" = the configured default)
-    query: str = ""           # web_search
+    query: str = ""           # web_search, summarize (the topic)
 
     @property
     def by_program(self) -> bool:
@@ -63,6 +65,8 @@ class Part:
             return f"[send_file] {self.file} -> {self.chat}" + (" (again)" if self.again else "") + "  - by the program"
         if self.type == "web_search":
             return f"[web_search] {self.engine or 'default'}: {self.query}  - by the program"
+        if self.type == "summarize":
+            return f"[summarize] {self.query} -> {self.file or '(default name)'}  - by the program"
         return self.goal + (f"  ({self.app})" if self.app else "")
 
 
@@ -91,6 +95,9 @@ checked. Part types:
   "Guide SOP.pdf"); again = true ONLY if the task says to send it even if it was sent before.
 - web_search: search the web. query = the words to search; engine = "google", "bing" or "baidu" if the
   task names one, else "".
+- summarize: summarize / 总结 / 归纳 the search results; always right after its web_search. query = the
+  same words as that search; file = the file name if the task names one ("保存成 端午.txt" -> "端午.txt"),
+  else "". The program writes the summary into a text file and opens it - no other part is needed for it.
 - generic: anything else. goal = what the screen shows when this part is done (a state, not a click);
   app = the application it happens in, one of: {apps} - or "".
 Rules:
@@ -109,6 +116,9 @@ task: 把 报价单.xlsx 发给李四，再用必应搜索 天气预报，打开
  {{"type": "send_file", "goal": "报价单.xlsx 已发给 李四", "app": "", "chat": "李四", "file": "报价单.xlsx", "again": false, "engine": "", "query": ""}},
  {{"type": "web_search", "goal": "天气预报 的搜索结果页已打开", "app": "", "chat": "", "file": "", "again": false, "engine": "bing", "query": "天气预报"}},
  {{"type": "generic", "goal": "第一个搜索结果已在新标签页打开", "app": "", "chat": "", "file": "", "again": false, "engine": "", "query": ""}}]}}
+task: 用百度搜索端午节习俗，把搜索结果总结一下，保存成 端午.txt -> {{"must_act": true, "parts": [
+ {{"type": "web_search", "goal": "端午节习俗 的搜索结果页已打开", "app": "", "chat": "", "file": "", "again": false, "engine": "baidu", "query": "端午节习俗"}},
+ {{"type": "summarize", "goal": "端午节习俗 的搜索结果已总结并保存到 端午.txt", "app": "", "chat": "", "file": "端午.txt", "again": false, "engine": "", "query": "端午节习俗"}}]}}
 task: 用画图画一个圆 -> {{"must_act": true, "parts": [
  {{"type": "generic", "goal": "画图的画布上有一个圆", "app": "画图", "chat": "", "file": "", "again": false, "engine": "", "query": ""}}]}}
 
@@ -131,7 +141,8 @@ def _part(obj) -> Part | None:
     if p.type == "web_search" and not p.query:
         p.type = "generic"
     if not p.goal:
-        p.goal = {"send_file": f"{p.file} 已发给 {p.chat}", "web_search": f"{p.query} 的搜索结果页已打开"}.get(p.type, "")
+        p.goal = {"send_file": f"{p.file} 已发给 {p.chat}", "web_search": f"{p.query} 的搜索结果页已打开",
+                  "summarize": f"{p.query} 的搜索结果已总结"}.get(p.type, "")
     return p if p.goal else None
 
 
@@ -145,6 +156,22 @@ def _expand(parts: list[Part]) -> list[Part]:
         else:
             out.append(p)
     return out[:MAX_PARTS]
+
+
+def _link_summaries(parts: list[Part]) -> list[Part]:
+    """A summarize part summarizes the search before it: no query -> that search's query;
+    no search before it at all -> nothing to summarize by program, so generic."""
+    last = ""
+    for p in parts:
+        if p.type == "web_search":
+            last = p.query
+        elif p.type == "summarize":
+            p.query = p.query or last
+            if not last:
+                p.type = "generic"
+            if not p.goal or p.goal == " 的搜索结果已总结":
+                p.goal = f"{p.query} 的搜索结果已总结"
+    return parts
 
 
 def plan_parts(vlm, task: str, apps: list[str]) -> tuple[list[Part], bool, str | None]:
@@ -165,5 +192,5 @@ def plan_parts(vlm, task: str, apps: list[str]) -> tuple[list[Part], bool, str |
         return fallback, not looks_conditional(task), f"no parts in reply: {r.text.strip()[:120]!r}"
     # a conditional phrasing decides (rule); otherwise the model - and only an explicit false = "state"
     must_act = False if looks_conditional(task) else obj.get("must_act") is not False
-    parts = _expand([p for p in (_part(x) for x in raw) if p])
+    parts = _link_summaries(_expand([p for p in (_part(x) for x in raw) if p]))
     return (parts, must_act, None) if parts else (fallback, not looks_conditional(task), "empty plan")

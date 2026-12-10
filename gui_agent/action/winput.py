@@ -37,7 +37,6 @@ if sys.platform == "win32":
     INPUT_KEYBOARD = 1
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_UNICODE = 0x0004
-    VK_RETURN, VK_TAB = 0x0D, 0x09
 
     _user32 = ctypes.windll.user32
     _kernel32 = ctypes.windll.kernel32

@@ -4,7 +4,8 @@ capture:
   save_dir: runs          # screenshots / overlays / jsonl logs (local disk only, NFR-001)
 
 ocr:
-  engine: easyocr         # easyocr | paddleocr | rapidocr (PP-OCR on onnxruntime, Week 3) | none
+  engine: rapidocr        # rapidocr (PP-OCR on onnxruntime, models inside the wheel - offline; the one used
+                          #   since Week 3) | easyocr | paddleocr (Week 1 comparison) | none
   languages: [ch_sim, en] # easyocr codes (paddle's "ch" models read Chinese + English)
   use_gpu: false
   model_dir: models/ocr   # pre-downloaded weights live here (intranet: no download)
@@ -19,7 +20,9 @@ ocr:
   # RapidOCR only (engine: rapidocr). Empty = the models inside the wheel (3.10: PP-OCRv6 small).
   rapid_version:          # e.g. PP-OCRv4 / PP-OCRv5 (downloaded once on first use)
   rapid_model_type:       # e.g. mobile / server / small
-  rapid_dml: false        # true = GPU through DirectML (pip install onnxruntime-directml instead of onnxruntime)
+  rapid_dml: false        # true = GPU through DirectML (pip install onnxruntime-directml instead of onnxruntime).
+                          #   Measured (Week 3, scripts/ocr_compare.py, RTX 3060 Ti): one window 0.18-1.12 s
+                          #   on GPU vs 1.07-12.15 s on CPU, same texts
   max_side: 1920          # downscale long side before OCR for speed (NFR-102: <2s); 0 = off
 
 uia:                      # UI Automation as a second perception source (Windows)
@@ -53,6 +56,9 @@ system:                   # Week 3 - the system channel: open / close without re
   # web_search parts: the search page is opened as an address in a NEW tab (google | bing | baidu) -
   # not the browser's own default engine (measured: changed to Yahoo by McAfee). A task naming an engine wins.
   search_engine: google
+  # summarize parts (Week 4): the summary .txt is saved here; empty = this user's Desktop. Never over an
+  # existing file ("name (2).txt" instead).
+  summary_folder:
 
 executor:
   dry_run: false          # true = log actions but don't move the real mouse

@@ -62,7 +62,7 @@ class VLMClient:
             raise ValueError(f"model {model!r} is an Ollama cloud model (NFR-001: weights must run locally)")
         from langchain_ollama import ChatOllama
 
-        self.model, self.base_url, self.max_side = model, base_url, max_side
+        self.model, self.base_url, self.max_side, self.keep_alive = model, base_url, max_side, keep_alive
         # temperature 0: the same screen gives the same answer (reproducible tests).
         # reasoning=False: Qwen3.5 "thinking" would add hundreds of tokens per step = seconds of latency.
         # num_predict: hard cap on answer length - a rambling small model can't stall a step for a minute.
@@ -71,12 +71,13 @@ class VLMClient:
                               client_kwargs={"timeout": timeout})
 
     def ask(self, prompt: str, image: Image.Image | None = None, system: str | None = None,
-            json_mode: bool = False, schema: dict | None = None) -> VLMReply:
+            json_mode: bool = False, schema: dict | None = None, num_predict: int | None = None) -> VLMReply:
         """json_mode: Ollama constrains decoding to valid JSON (idea from local-computer-use-agent, which
         sends "format": "json"), so a small model cannot answer in prose.
         schema: a JSON schema instead (preferred). Plain "json" lets a model emit whitespace forever
         until Ollama aborts ("token repeat limit reached"); a schema fixes the keys and their types.
-        Either way the content is still checked by parse.py - valid JSON is not a valid action."""
+        Either way the content is still checked by parse.py - valid JSON is not a valid action.
+        num_predict: a different answer-length cap for this one call (a summary needs more than an action)."""
         from langchain_core.messages import HumanMessage, SystemMessage
 
         content: list[dict] = [{"type": "text", "text": prompt}]
@@ -87,7 +88,8 @@ class VLMClient:
             content.append({"type": "image_url", "image_url": {"url": _data_url(sent_img)}})
         messages = ([SystemMessage(content=system)] if system else []) + [HumanMessage(content=content)]
         t0 = time.perf_counter()
-        r = self.llm.invoke(messages, format=schema or ("json" if json_mode else None))
+        llm = self.llm if num_predict is None else self.llm.model_copy(update={"num_predict": num_predict})
+        r = llm.invoke(messages, format=schema or ("json" if json_mode else None))
         text = str(r.content) or str(r.additional_kwargs.get("reasoning_content", ""))  # some models answer only there
         return VLMReply(text, time.perf_counter() - t0, self.model, sent, dict(r.response_metadata))
 
@@ -117,6 +119,19 @@ class VLMClient:
         return None
 
 
+    def warm(self, timeout: float = 300.0) -> float:
+        """Load the model into memory now (Ollama: an empty request loads it and returns) -> seconds.
+        Measured (Week 4): the first call after Ollama had unloaded the model - the planner's, text
+        only - ran into the 60 s timeout while the weights were loading; the task then ran without a
+        plan and failed. The same task 4 minutes later (model loaded): planned and done in 14 s.
+        Already loaded: returns in milliseconds."""
+        import ollama
+
+        t0 = time.perf_counter()
+        ollama.Client(host=self.base_url, timeout=timeout).generate(model=self.model, prompt="",
+                                                                    keep_alive=self.keep_alive)
+        return time.perf_counter() - t0
+
     def unload(self) -> None:
         """Free the model's VRAM now (Ollama: empty request with keep_alive=0), e.g. before loading
         another model, so each one is measured with the GPU to itself."""
@@ -132,10 +147,10 @@ class FakeVLM:
         self.replies, self.max_side, self.model = list(replies), max_side, "fake"
         self.calls: list[dict] = []
 
-    def ask(self, prompt, image=None, system=None, json_mode=False, schema=None) -> VLMReply:
+    def ask(self, prompt, image=None, system=None, json_mode=False, schema=None, num_predict=None) -> VLMReply:
         sent = prepare_image(image, self.max_side).size if image is not None else None
         self.calls.append({"prompt": prompt, "system": system, "sent_size": sent, "json_mode": json_mode,
-                           "schema": schema})
+                           "schema": schema, "num_predict": num_predict})
         text = self.replies.pop(0) if self.replies else ""
         if isinstance(text, Exception):
             raise text                                   # e.g. Ollama aborting a degenerate answer

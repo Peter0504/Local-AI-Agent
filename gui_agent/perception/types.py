@@ -156,11 +156,3 @@ class PerceptionResult:
         if include_image:
             d["image"] = self.image
         return d
-
-    def to_prompt_text(self, max_items: int = 150) -> str:
-        """Compact text listing for an LLM prompt (draft; finalised in week 2/3, FR-304)."""
-        lines = [f"Screen size: {self.screen.pixel_width}x{self.screen.pixel_height} px"]
-        for it in self.ocr_items[:max_items]:
-            cx, cy = it.bbox.center
-            lines.append(f"[{it.id}] \"{it.text}\" center=({cx},{cy}) box={it.bbox.to_list()} conf={it.confidence:.2f}")
-        return "\n".join(lines)
