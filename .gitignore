@@ -52,5 +52,3 @@ gui_agent/action/sandbox_targets.py
 
 # integration-test data model (used only by scripts/integration_test.py, kept on this machine)
 gui_agent/integration.py
-
-lora/
