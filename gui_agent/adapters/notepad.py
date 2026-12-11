@@ -12,6 +12,14 @@ Only a NOTICE is confirmed: the message must match `messages` and every button o
 an acknowledgement (`buttons`). A choice such as "Do you want to save?" (Save / Don't save / Cancel)
 is never touched - deciding that is not the program's job.
 
+Restored tabs whose file still exists (or unsaved tabs) open in front as well. Measured in run accept
+9be5a79: A02 opened Notepad on the previous task's unsaved "*产品手册目录" and saved both texts into the
+new file; A19 opened on A04's unsaved "*会议记录_1169.txt" and spent its step budget getting out of it.
+fresh_tab() is the program's answer: the first time a run sees a Notepad window, if the tab in front
+is neither blank nor a document the task names, the program presses Ctrl+N and checks that a blank
+tab is now in front. The old tab is left exactly as it was (it may be the user's own unsaved work) -
+the program only opens a new tab, never closes or discards one.
+
 Config (apps: 记事本:):
     adapter: notepad
     dismiss_missing_file: {messages: ["Cannot find", "找不到"], buttons: [OK, 确定]}
@@ -19,6 +27,8 @@ Config (apps: 记事本:):
 from __future__ import annotations
 
 import logging
+import ntpath
+import re
 import time
 
 from .base import AppAdapter
@@ -85,6 +95,45 @@ def dismiss_dialogs(hwnd, messages, buttons, max_dialogs: int = 10, wait: float 
     return done
 
 
+_MAIN = re.compile(r"\s-\s(?:Notepad|记事本)$")                  # the main window, not "Save as" & co.
+_BLANK = re.compile(r"^(?:Untitled|无标题)\s-\s(?:Notepad|记事本)$")   # an empty new tab ("*" = typed in)
+_FILE_TAB = re.compile(r"^\*?\s*(.+?\.[A-Za-z0-9]{1,5})\s-\s")       # a tab with a file: "<name>.<ext> - "
+
+
+def tab_to_leave(title: str, task: str) -> str | None:
+    """The tab in front, by name, when the task should NOT be typed into it (the program then opens a
+    new tab); None = blank already, a document the task names, or not the main Notepad window.
+    An unsaved tab without a file is titled by its first line ("*产品手册目录") - never the task's."""
+    t = (title or "").strip()
+    if not _MAIN.search(t) or _BLANK.match(t):
+        return None
+    m = _FILE_TAB.match(t)
+    if m and ntpath.splitext(m.group(1))[0].lower() in task.lower():
+        return None
+    return _MAIN.sub("", t).lstrip("*").strip() or t
+
+
+def _ctrl_n(hwnd) -> bool:
+    """Ctrl+N into Notepad - only if it is (or can be brought) in front."""
+    import pyautogui
+
+    from ..perception.window import activate_window, is_foreground
+
+    if not is_foreground(hwnd):
+        activate_window(hwnd)
+        time.sleep(0.3)
+    if not is_foreground(hwnd):
+        return False
+    pyautogui.hotkey("ctrl", "n")
+    return True
+
+
+def _title_of(hwnd) -> str:
+    from ..perception.window import window_info
+
+    return (window_info(hwnd) or {}).get("title", "")
+
+
 class NotepadAdapter(AppAdapter):
     name = "notepad"
     MESSAGES = ("Cannot find", "找不到")
@@ -104,3 +153,18 @@ class NotepadAdapter(AppAdapter):
         changed = super().prepare(hwnd)
         self.dismissed = dismiss_dialogs(hwnd, self.messages, self.buttons, self.MAX_DIALOGS) if hwnd else []
         return changed or bool(self.dismissed)
+
+    def fresh_tab(self, hwnd, title: str, task: str, press=None, title_of=None, sleep=time.sleep) -> str | None:
+        """A blank tab in front instead of a left-over one (see the module doc). Returns the sentence
+        for the agent's history when the program opened one, else None."""
+        press, title_of = press or _ctrl_n, title_of or _title_of
+        old = tab_to_leave(title, task)
+        if not old or not press(hwnd):
+            return None
+        for _ in range(4):                        # the new tab takes a moment
+            sleep(0.25)
+            if _BLANK.match(title_of(hwnd).strip()):
+                return (f"the program opened a NEW blank tab (ctrl+n): Notepad had opened on {old!r}, left from an "
+                        f"earlier session and not named by the task - that tab is left unchanged; type into the new one")
+        log.info("notepad: ctrl+n did not bring a blank tab to the front (was %r)", old)
+        return None

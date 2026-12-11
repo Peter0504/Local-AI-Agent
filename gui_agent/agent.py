@@ -526,6 +526,7 @@ class Agent:
         self.parts: list[Part] = []                   # the current run's plan
         self.summary_check: dict = {}                 # last summarize part: page size, grounded share
         self._started = time.time()                   # wall clock of the run's start: files saved since then
+        self._seen_windows: set = set()               # windows this run already offered to adapter.fresh_tab
 
     def _warm(self) -> float | None:
         """The model loaded BEFORE the planner's call (vlm.warm). A loading model is not a planning
@@ -623,6 +624,7 @@ class Agent:
     def _run(self, task: str) -> AgentResult:
         t_start = time.perf_counter()
         self._started = time.time()
+        self._seen_windows = set()
         res = AgentResult("running", task=task, session_dir=getattr(self.session, "dir", None))
         warm_s = self._warm()
         parts, res.must_act, err = plan_parts(self.vlm, task, self.app_names)
@@ -693,6 +695,13 @@ class Agent:
                     if repeated:
                         res.status, res.message = "stuck", f"the same step 3 times without progress: {repeated}"
                         break
+
+                note = self._fresh_tab(p, task, current)
+                if note:                                  # a blank tab instead of a left-over one: look again
+                    res.history.append(StepLog("(program) new tab", "", note))
+                    self.out(f"         (program) {note}")
+                    self._log("program_new_tab", n=n, note=note)
+                    p = self.perceive(f"agent_{n:02d}b", self.focus())
 
                 if self.parts[current].by_program:        # the program does this part - no model step
                     self.out(f"step {n:>2} [{current + 1}/{len(res.plan)}] (program) {self.parts[current].label()}")
@@ -790,6 +799,22 @@ class Agent:
         except KeyboardInterrupt:
             res.status, res.message = "user_stopped", "Ctrl+C"
         return self._end(res, t_start, res.status, res.message)
+
+    def _fresh_tab(self, p, task: str, current: int) -> str | None:
+        """The FIRST time this run sees a window: its adapter may put a blank document in front
+        (Notepad reopens the last session's tabs - adapters/notepad.py). Not for a program part and not
+        for a part that only closes the app. Only once per window, so the tab the model types into
+        later is never replaced."""
+        w = p.window or {}
+        hwnd = w.get("hwnd")
+        if not hwnd or hwnd in self._seen_windows or current >= len(self.parts):
+            return None
+        self._seen_windows.add(hwnd)
+        fresh = getattr(for_process(self.adapters, w.get("process")), "fresh_tab", None)
+        part = self.parts[current]
+        if not fresh or part.by_program or (part.app and only_closed(part.goal, self._app_words(part.app))):
+            return None
+        return fresh(hwnd, w.get("title", ""), task)
 
     def _file_roots(self) -> list[str]:
         """Where a saved file is looked for: the known folders (Desktop ...) and the open_file roots."""
