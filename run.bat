@@ -20,7 +20,7 @@ rem   run cli som --app Notepad       numbered marks the model will see (Set-of-
 rem   run cli ocr                      python -m gui_agent.cli ...
 rem   run scripts\check_env.py         any script / python arguments
 rem
-rem Set GUI_AGENT_VENV to use another env, e.g.:  set GUI_AGENT_VENV=.venv-paddle
+rem Set GUI_AGENT_VENV to use another env, e.g.:  set GUI_AGENT_VENV=.venv-test
 setlocal
 set "ROOT=%~dp0"
 if not defined GUI_AGENT_VENV set "GUI_AGENT_VENV=.venv"

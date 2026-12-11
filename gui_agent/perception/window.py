@@ -3,7 +3,7 @@
 Returns {left, top, width, height, title} in OS coordinates, or None.
 
 Windows: implemented with ctypes (no extra dependency).
-macOS / Linux: TODO for you if you test there — see the hints in each branch.
+macOS / Linux: not implemented (the agent targets Windows); the hints in each branch say how.
 """
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ def get_active_window() -> dict | None:
     if system == "Windows":
         return _active_window_windows()
     if system == "Darwin":
-        # TODO(optional): pip install pyobjc-framework-Quartz, then use
+        # not implemented - would be: pip install pyobjc-framework-Quartz, then
         # CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, ...) and take the
         # first entry with kCGWindowLayer == 0 -> kCGWindowBounds.
         raise NotImplementedError("active-window capture not implemented on macOS yet")
-    # TODO(optional): Linux/X11 -> `xdotool getactivewindow getwindowgeometry --shell`
+    # not implemented - Linux/X11 would be: `xdotool getactivewindow getwindowgeometry --shell`
     raise NotImplementedError(f"active-window capture not implemented on {system} yet")
 
 

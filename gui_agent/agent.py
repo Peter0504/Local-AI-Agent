@@ -228,7 +228,8 @@ _GOAL_FILE = re.compile(r"[^\s'\"“”‘’「」《》<>|:*?/\\，。、；�
 def goal_files(goal: str, file: str = "") -> list[str]:
     """The file names a subtask is about: its part's file, then every 'name.ext' in its goal text."""
     names = [file.strip()] if (file or "").strip() else []
-    return names + [m for m in _GOAL_FILE.findall(goal or "") if m not in names]
+    goal = re.sub(r"(?:https?://|www\.)\S+", " ", goal or "", flags=re.I)  # "打开 https://example.com": no file
+    return names + [m for m in _GOAL_FILE.findall(goal) if m not in names]
 
 
 def saved_since(names: list[str], folders: list[str], since: float, goal: str = "") -> str | None:
@@ -265,11 +266,79 @@ def file_evidence(names: list[str], window: dict | None, folders: list[str], sin
 
     title = (window or {}).get("title") or ""
     if ((window or {}).get("process") or "").lower() != "explorer.exe":
-        for n in names:
-            if re.search(r"(?:^|[\s*\\/>])" + re.escape(n) + r"(?=\s|$)", title, re.I):
+        for n in names:      # "*name" = unsaved changes: the window shows them, the file may not hold them
+            if re.search(r"(?:^|[\s\\/>])" + re.escape(n) + r"(?=\s|$)", title, re.I) and not unsaved(n, title):
                 return f"the window {title!r} is {n!r}"
     path = saved_since(names, folders, since, goal) if names else None
     return f"{os.path.basename(path)!r} was saved during this run" if path else None
+
+
+def unsaved(name: str, title: str) -> bool:
+    """An editor title "*name - App": the document has changes that are not saved yet."""
+    return bool(re.search(r"\*\s*" + re.escape(name) + r"(?=\s|$)", title or "", re.I))
+
+
+_SAVE_GOAL = re.compile(r"保存|另存|存到|存为|\bsaved?\b", re.I)
+_OPEN_GOAL = re.compile(r"打开|\bopen(?:ed)?\b", re.I)
+
+
+def file_goal_problem(goal: str, names: list[str], window: dict | None, windows: list[dict] = ()) -> str | None:
+    """"done" for a subtask that names a file, with no program evidence (file_evidence found neither its
+    window nor a file saved during this run). Measured (accept fc50438, 3 of 6 overclaims): A04 "...并保存"
+    accepted while the title was "*会议记录_1977.txt" (never saved); A03 "销售统计表_6291.csv 已打开"
+    accepted on File Explorer's search results for that name (the typed name was on the screen)."""
+    if not names:
+        return None
+    n, title = names[0], (window or {}).get("title") or ""
+    if _SAVE_GOAL.search(goal or ""):
+        if unsaved(n, title):
+            return (f"{n!r} is NOT saved: the title {title!r} starts with '*' (unsaved changes). Save it "
+                    f"(ctrl+s), then look at the title again")
+        return (f"{n!r} was NOT saved during this run (the program checked the folders). Save it under "
+                f"that name first")
+    if _OPEN_GOAL.search(goal or ""):
+        if any(file_evidence([n], w, [], 0) for w in windows):     # open behind another window: it is open.
+            return None                                               # measured: accept 9be5a79, A03 r1 passed so
+        return (f"no window shows {n!r} itself: a file list or search results that contain the name do not "
+                f"count (the program checks the window titles). Open the file (open_file, or double-click it "
+                f"in the file list) and check that its own window comes to the front")
+    return None
+
+
+# a folder a subtask creates: "桌面上已有一个名为 项目归档_1 的文件夹", "桌面已新建文件夹 资料_1"
+_FOLDER_NAMES = (re.compile(r"(?:名为|名叫|叫做?|命名为)\s*[“\"'‘「]?([^\s“”\"'‘’「」，。、；]+?)[”\"'’」]?\s*的?(?:文件夹|folder)", re.I),
+                 re.compile(r"(?:文件夹|folder)\s*[：:]?\s*[“\"'‘「]?([^\s“”\"'‘’「」，。、；的]+)", re.I))
+_FOLDER_GOAL = re.compile(r"新建|创建|建立|建好|已有|存在|\bcreated?\b|\bexists?\b", re.I)
+_NOT_A_NAME = re.compile(r"^(?:已|被|新建|创建|建立|里|中|内|下)")
+
+
+def goal_folder(goal: str) -> str | None:
+    """The folder a subtask says exists / was created - None for a subtask about a file (in a folder)."""
+    g = goal or ""
+    if not _FOLDER_GOAL.search(g) or not re.search(r"文件夹|folder", g, re.I) or goal_files(g):
+        return None
+    for rx in _FOLDER_NAMES:
+        m = rx.search(g)
+        if m and len(m.group(1)) >= 2 and not _NOT_A_NAME.match(m.group(1)):
+            return m.group(1)
+    return None
+
+
+def folder_on_disk(name: str, roots: list[str]) -> str | None:
+    """Path of a folder with this name directly in one of the roots or one level below."""
+    import os
+
+    for root in dict.fromkeys(r for r in roots if r):
+        if os.path.isdir(os.path.join(root, name)):
+            return os.path.join(root, name)
+        try:
+            subs = [os.path.join(root, d) for d in os.listdir(root)]
+        except OSError:
+            continue
+        for d in subs:
+            if os.path.isdir(os.path.join(d, name)):
+                return os.path.join(d, name)
+    return None
 
 
 def wrong_app_problem(app: str, names: list[str], window: dict | None) -> str | None:
@@ -578,9 +647,13 @@ class Agent:
                 # closed, "done" - refused as "'归档说明_8536', the text you typed last, is NOT on the screen";
                 # the text left with the window. The model opened Notepad again, 14 and 18 steps.
                 proof = None
+                folder = where = None
                 if d.ok and part and d.terminal in ("done", "subtask_done"):
+                    folder = goal_folder(plan[current])            # a folder subtask: the disk decides
+                    where = folder and folder_on_disk(folder, self._file_roots())
                     proof = ((None if closed_problem(plan[current], words, self.windows()) else
                               f"no {part.app} window is open") if closing else
+                             f"the folder {folder!r} exists ({where})" if where else
                              file_evidence(goal_files(plan[current], part.file), p.window, self._file_roots(),
                                            self._started, plan[current]))
                 problem = claim_problem(p, None if proof else typed_last, task, must_act) if d.ok and final else None
@@ -590,6 +663,12 @@ class Agent:
                     # "<app> is closed": its window cannot be in front - the open windows decide
                     problem = problem or (closed_problem(plan[current], words, self.windows()) if closing
                                           else wrong_app_problem(part.app, words, p.window))
+                    # a named folder / file: the disk and the window titles decide, not the screenshot.
+                    # Measured (accept fc50438, A14 r3): "the folder 项目归档_9039 already exists" - it did not
+                    problem = problem or (f"there is no folder {folder!r} yet (the program checked the disk) - "
+                                          f"it is not created. Create it and give it that name" if folder else
+                                          file_goal_problem(plan[current], goal_files(plan[current], part.file),
+                                                            p.window, self.windows()))
                 if d.ok and d.terminal == "done":       # "done" skips the later subtasks: a "closed" one is checked
                     problem = problem or self._later_closed(plan, current)
                 if proof and not problem:
@@ -814,6 +893,11 @@ class Agent:
         part = self.parts[current]
         if not fresh or part.by_program or (part.app and only_closed(part.goal, self._app_words(part.app))):
             return None
+        # only an app the task is about. Measured (accept fc50438, A13 "打开文件资源管理器"): the test's own
+        # Notepad file was in front and got a new tab it did not need
+        if not any(app_in_front([n, *al], w) and any(x and x.lower() in task.lower() for x in (n, *al))
+                   for n, al in self.apps):
+            return None
         return fresh(hwnd, w.get("title", ""), task)
 
     def _file_roots(self) -> list[str]:
@@ -984,6 +1068,9 @@ class Agent:
             if _VERIFY_PAGE.search(title):
                 return "verify", (f"NOT searched: {engine} asks for a human check (window {title!r}) - please pass "
                                   f"it in the browser, then run the task again"), ""
+        why = for_process(self.adapters, (q.window or {}).get("process")).blocked(q.window)
+        if why:      # only the user can get past it (e.g. choose a Chrome profile = an account)
+            return "verify", f"NOT searched: {why}", ""
         return "failed", (f"NOT searched: opened the {engine} search for {part.query!r}, but no results page came "
                           f"to the front (window {(q.window or {}).get('title')!r})"), ""
 

@@ -1,18 +1,15 @@
-"""OCR engines behind one interface (FR-002).
+"""OCR behind one interface (FR-002): RapidOCR, or none.
 
-All engines return list[OCRItem] in *original screenshot pixel space* with a
-confidence score, regardless of internal resizing.
+An engine returns list[OCRItem] in *original screenshot pixel space* with a confidence score,
+regardless of internal resizing.
 
-PRIVACY (NFR-001): both EasyOCR and PaddleOCR try to download weights from the
-internet on first use. On an intranet machine:
-  1. download the weights once on a connected machine,
-  2. copy them into `ocr.model_dir`,
-  3. keep `ocr.allow_download: false`.
-See docs/OFFLINE_MODELS.md.
+Week 1 compared EasyOCR and PaddleOCR; Week 3 moved to RapidOCR (the same PP-OCR models on ONNX
+Runtime): the Paddle framework crashed on Windows, EasyOCR needed 8-12 s per window on the CPU, and
+RapidOCR reads a window in 0.2-1.1 s on the GPU (DirectML) with its models inside the wheel - nothing
+is downloaded (NFR-001). The other two engines were removed in the Week 4 clean-up.
 """
 from __future__ import annotations
 
-import os
 import re
 import time
 from abc import ABC, abstractmethod
@@ -23,11 +20,6 @@ from PIL import Image
 from .types import BBox, OCRItem
 
 _PUNCT_ONLY = re.compile(r"^[\W_]+$", re.UNICODE)
-
-
-def rgb_to_grey(rgb: np.ndarray) -> np.ndarray:
-    """ITU-R BT.601 luma, the same weights as OpenCV's RGB2GRAY: 0.299 R + 0.587 G + 0.114 B."""
-    return np.asarray(Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8), "RGB").convert("L"))
 
 
 def pad_to_ratio(rgb: np.ndarray, max_ratio: float) -> tuple[np.ndarray, int]:
@@ -140,109 +132,6 @@ class OCREngine(ABC):
         return out
 
 
-class EasyOCREngine(OCREngine):
-    name = "easyocr"
-
-    def __init__(self, languages=("ch_sim", "en"), use_gpu=False, model_dir=None, allow_download=False,
-                 batch_size=1, **kw):
-        super().__init__(**kw)
-        import easyocr
-
-        self.batch_size = batch_size  # >1 batches the recognizer: big win on GPU
-
-        self.reader = easyocr.Reader(
-            list(languages),
-            gpu=use_gpu,
-            model_storage_directory=model_dir,
-            download_enabled=allow_download,
-            verbose=False,
-        )
-
-    def _recognize(self, rgb):
-        # Same as reader.readtext(), but split in two so we can time each stage (stage timing):
-        #   detect    (CRAFT)  -> cost grows with image size  -> tune max_side / capture area
-        #   recognize (CRNN)   -> cost grows with box count   -> tune batch_size
-        t0 = time.perf_counter()
-        horizontal, free = self.reader.detect(rgb)          # detection: RGB, as for image files
-        t1 = time.perf_counter()
-        # Recognition works on a GREYSCALE image. Given a 3-channel array, EasyOCR converts it with
-        # COLOR_BGR2GRAY (it assumes BGR) - with our RGB that swaps the red/blue weights (red counted
-        # at 11% instead of 30%). No effect on black/white text, but it changes contrast for coloured
-        # text or highlights. So we compute the grey image correctly ourselves and pass it in
-        # (a 2-D array is used as-is by EasyOCR).
-        grey = rgb_to_grey(rgb)
-        res = self.reader.recognize(grey, horizontal[0], free[0], batch_size=self.batch_size)
-        t2 = time.perf_counter()
-        self.last_stage_times = {"detect": t1 - t0, "recognize": t2 - t1}
-        return [(poly, text, conf) for poly, text, conf in res]
-
-    @property
-    def device(self) -> str:
-        return str(getattr(self.reader, "device", "unknown"))
-
-
-class PaddleOCREngine(OCREngine):
-    """PaddleOCR 3.x (`.predict()`), with a fallback for 2.x (`.ocr(cls=True)`).
-
-    Offline (intranet): models are looked up in  <model_dir>/paddle/<model name>/ .
-    Copy them there from ~/.paddlex/official_models/ after one online run
-    (see docs/OFFLINE_MODELS.md).
-    """
-
-    name = "paddleocr"
-
-    def __init__(self, languages=("ch",), use_gpu=False, model_dir=None, allow_download=False,
-                 det_model="PP-OCRv5_mobile_det", rec_model="PP-OCRv5_mobile_rec", mkldnn=False, **kw):
-        super().__init__(**kw)
-        if not allow_download:
-            # Skip PaddleX's "can I reach the model servers?" check (slow / fails offline).
-            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-        from paddleocr import PaddleOCR
-
-        lang = "ch" if any(l.startswith("ch") for l in languages) else languages[0]
-        self._v3 = int(getattr(__import__("paddleocr"), "__version__", "3").split(".")[0]) >= 3
-        if self._v3:
-            args = dict(
-                device="gpu:0" if use_gpu else "cpu",
-                # These three are for photos of paper documents; useless on screenshots and slow.
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=False,
-                text_detection_model_name=det_model,
-                text_recognition_model_name=rec_model,
-                # oneDNN (MKL-DNN) CPU acceleration OFF by default. Measured (Windows, paddlepaddle 3.3.1,
-                # paddleocr 3.7.0, CPU): with it on, the first predict() failed with "NotImplementedError:
-                # ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]"
-                # in onednn_instruction.cc. Config ocr.paddle_mkldnn: true to try it again.
-                enable_mkldnn=bool(mkldnn),
-            )
-            for kind, model in (("text_detection", det_model), ("text_recognition", rec_model)):
-                local = os.path.join(model_dir or "", "paddle", model)
-                if model_dir and os.path.isdir(local):
-                    args[f"{kind}_model_dir"] = local
-                elif not allow_download:
-                    raise FileNotFoundError(
-                        f"PaddleOCR model {model!r} not found at {local} and allow_download=false. "
-                        "See docs/OFFLINE_MODELS.md")
-            self.ocr = PaddleOCR(**args)
-        else:  # 2.x
-            self.ocr = PaddleOCR(lang=lang, use_angle_cls=False, use_gpu=use_gpu, show_log=False)
-        self.device = "gpu:0" if use_gpu else "cpu"
-
-    def _recognize(self, rgb):
-        bgr = rgb[:, :, ::-1].copy()  # paddle expects BGR like cv2
-        out = []
-        if self._v3:
-            for r in self.ocr.predict(bgr):  # one result per input image; dict-like
-                for poly, text, score in zip(r["rec_polys"], r["rec_texts"], r["rec_scores"]):
-                    out.append((np.asarray(poly).tolist(), text, float(score)))
-        else:
-            for page in self.ocr.ocr(bgr, cls=False) or []:
-                for poly, (text, score) in page or []:
-                    out.append((poly, text, score))
-        return out
-
-
 class RapidOCREngine(OCREngine):
     """RapidOCR (Week 3): PaddleOCR's PP-OCR models run on ONNX Runtime - no Paddle framework.
 
@@ -250,7 +139,7 @@ class RapidOCREngine(OCREngine):
     Measured on Windows: the Paddle framework itself crashed (oneDNN, "ConvertPirAttribute2Runtime-
     Attribute"); here the same kind of models run without it. The models ship INSIDE the rapidocr
     wheel (3.10: PP-OCRv6 small det + rec), so it works offline with nothing to download, and it
-    uses opencv-python-headless like EasyOCR (no cv2 clash).
+    uses opencv-python-headless (no cv2 clash).
     """
 
     name = "rapidocr"
@@ -265,7 +154,7 @@ class RapidOCREngine(OCREngine):
     # mostly fine - why the title was read before WeChat was maximised.
     region_max_ratio = 8
 
-    def __init__(self, use_gpu=False, version=None, model_type=None, dml=False, **kw):
+    def __init__(self, version=None, model_type=None, dml=False, **kw):
         super().__init__(**kw)
         from rapidocr import RapidOCR
 
@@ -329,21 +218,8 @@ def build_ocr_engine(cfg: dict) -> OCREngine:
         min_text_len=cfg.get("min_text_len", 1),
         max_side=cfg.get("max_side", 1920),
     )
-    backend = dict(
-        languages=cfg.get("languages", ["ch_sim", "en"]),
-        use_gpu=cfg.get("use_gpu", False),
-        model_dir=cfg.get("model_dir"),
-        allow_download=cfg.get("allow_download", False),
-    )
-    if engine == "easyocr":
-        return EasyOCREngine(**backend, batch_size=cfg.get("batch_size", 1), **common)
-    if engine == "paddleocr":
-        backend["languages"] = cfg.get("paddle_lang", ["ch"])
-        return PaddleOCREngine(**backend, det_model=cfg.get("paddle_det_model", "PP-OCRv5_mobile_det"),
-                               rec_model=cfg.get("paddle_rec_model", "PP-OCRv5_mobile_rec"),
-                               mkldnn=cfg.get("paddle_mkldnn", False), **common)
     if engine == "rapidocr":
-        return RapidOCREngine(use_gpu=cfg.get("use_gpu", False), version=cfg.get("rapid_version"),
+        return RapidOCREngine(version=cfg.get("rapid_version"),
                               model_type=cfg.get("rapid_model_type"), dml=cfg.get("rapid_dml", False), **common)
     if engine == "none":
         return NullOCREngine(**common)

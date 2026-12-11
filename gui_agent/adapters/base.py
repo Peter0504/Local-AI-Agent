@@ -49,6 +49,12 @@ class AppAdapter:
         """Layer 2: None = the action may run; a sentence = refused, shown to the model."""
         return None
 
+    def blocked(self, window: dict | None) -> str | None:
+        """Why this window cannot show what the program opened (config `blocked_titles`: exact window
+        title -> reason). Measured (accept 9be5a79): Chrome stayed on its profile picker, window title
+        exactly "Google Chrome"; 8 searches ended as "no results page came to the front"."""
+        return (self.cfg.get("blocked_titles") or {}).get(((window or {}).get("title") or "").strip())
+
 
 def is_send(d) -> bool:
     """Would this action SEND what is in a chat box? Enter (also at the end of typed text, also

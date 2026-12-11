@@ -11,7 +11,7 @@ Limits (be honest about these in the report):
     "Bold" / "粗体" but show no text. `text_visible` is a heuristic that flags those.
   * Big trees (Excel grid, long web pages) are slow to walk; max_elements / time_budget cap it.
 
-Windows only (pip install uiautomation). macOS AX / Linux AT-SPI: TODO if needed.
+Windows only (pip install uiautomation). macOS AX / Linux AT-SPI: not implemented (the agent targets Windows).
 """
 from __future__ import annotations
 

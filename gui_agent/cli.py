@@ -187,8 +187,7 @@ def cmd_bench(cfg, args):
     from .perception import Perceiver, ScreenCapturer, build_ocr_engine
 
     eng = build_ocr_engine(cfg["ocr"])
-    print(f"engine={eng.name} device={getattr(eng, 'device', 'n/a')} max_side={eng.max_side} "
-          f"batch_size={getattr(eng, 'batch_size', '-')}")
+    print(f"engine={eng.name} device={getattr(eng, 'device', 'n/a')} max_side={eng.max_side}")
     p = Perceiver(ScreenCapturer(cfg["capture"]["monitor"]), eng, save=False)
     n_items = len(p.perceive().ocr_items)  # warm-up (model load / first-call overhead)
     print(f"text boxes on screen: {n_items}")

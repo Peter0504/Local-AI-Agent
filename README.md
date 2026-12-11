@@ -47,7 +47,7 @@
 | `gui_agent/perception/` | 截图（`screen`）、窗口、OCR、UIA 控件树（`ui_tree`）、编号标记（`som`）、DPI 布局 |
 | `gui_agent/planning/` | 任务拆分（`planner`）、提示词（`prompt`）、模型调用（`vlm`）、回复解析与校验（`parse`、`validate`）、搜索总结（`summarize`） |
 | `gui_agent/action/` | 动作格式、安全检查（`safety`）、执行器、Windows 鼠标键盘、系统通道（打开文件、发附件）、应用启动 |
-| `gui_agent/adapters/` | 应用适配：微信（聊天标题、会话、输入框、发文件）、记事本 |
+| `gui_agent/adapters/` | 应用适配：微信（聊天标题、会话、输入框、发文件）、记事本（提示框、上次会话留下的旧标签页） |
 | `gui_agent/channels.py` | 按应用选择感知通道 |
 | `gui_agent/agent.py` | 感知 → 决策 → 执行 → 检查的循环，以及程序部分 |
 | `gui_agent/cli.py` | 命令行 |
@@ -71,7 +71,7 @@ ollama pull qwen3.5:4b
 - Ollama 安装包；
 - 模型文件夹 `%USERPROFILE%\.ollama\models`，放到内网机器的同一位置。
 
-**3. OCR 模型**：RapidOCR 的模型已经包含在 wheel 里，不用另外下载。`ocr.allow_download` 保持 `false`。
+**3. OCR 模型**：RapidOCR 的模型已经包含在 wheel 里，不用另外下载，运行时也不会联网（`ocr.rapid_version` 保持为空）。
 
 **内网机器上安装：**
 ```bat

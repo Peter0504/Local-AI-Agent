@@ -4,24 +4,14 @@ capture:
   save_dir: runs          # screenshots / overlays / jsonl logs (local disk only, NFR-001)
 
 ocr:
-  engine: rapidocr        # rapidocr (PP-OCR on onnxruntime, models inside the wheel - offline; the one used
-                          #   since Week 3) | easyocr | paddleocr (Week 1 comparison) | none
-  languages: [ch_sim, en] # easyocr codes (paddle's "ch" models read Chinese + English)
-  use_gpu: false
-  model_dir: models/ocr   # pre-downloaded weights live here (intranet: no download)
-  allow_download: false   # MUST stay false on intranet machines
+  engine: rapidocr        # rapidocr (PP-OCR on onnxruntime, models inside the wheel - offline) | none
   min_confidence: 0.40    # drop OCR boxes below this score
   min_text_len: 1
-  batch_size: 1           # easyocr recognizer batch; try 8-16 on GPU
-  # PaddleOCR only (engine: paddleocr). mobile = fast; server = more accurate, ~3x slower
-  paddle_det_model: PP-OCRv5_mobile_det
-  paddle_rec_model: PP-OCRv5_mobile_rec
-  paddle_mkldnn: false    # oneDNN CPU acceleration; on = "ConvertPirAttribute2RuntimeAttribute" error (Win, 3.3.1)
-  # RapidOCR only (engine: rapidocr). Empty = the models inside the wheel (3.10: PP-OCRv6 small).
-  rapid_version:          # e.g. PP-OCRv4 / PP-OCRv5 (downloaded once on first use)
+  # Empty = the models inside the wheel (3.10: PP-OCRv6 small) - nothing is downloaded (NFR-001).
+  rapid_version:          # e.g. PP-OCRv4 / PP-OCRv5 (downloaded once on first use - not on an intranet)
   rapid_model_type:       # e.g. mobile / server / small
   rapid_dml: false        # true = GPU through DirectML (pip install onnxruntime-directml instead of onnxruntime).
-                          #   Measured (Week 3, scripts/ocr_compare.py, RTX 3060 Ti): one window 0.18-1.12 s
+                          #   Measured (Week 3, OCR comparison script, RTX 3060 Ti): one window 0.18-1.12 s
                           #   on GPU vs 1.07-12.15 s on CPU, same texts
   max_side: 1920          # downscale long side before OCR for speed (NFR-102: <2s); 0 = off
 
@@ -123,6 +113,8 @@ apps:
   Chrome:
     aliases: [Google Chrome, Chrome]
     processes: [chrome.exe]
+    blocked_titles:         # a window with exactly this title shows no page; only the user can get past it
+      Google Chrome: "Chrome shows its profile picker ('选择用户'), not a page - choose a profile in Chrome (or untick 'show on startup'), then run the task again"
   Edge:
     aliases: [Microsoft Edge, Edge]
     processes: [msedge.exe]
@@ -130,6 +122,8 @@ apps:
     aliases: [文件资源管理器, 资源管理器, File Explorer, Explorer]
     processes: [explorer.exe]
     launch: explorer.exe
+    # measured (accept fc50438, A14 3/3): Explorer opened on 主文件夹 (Home), where 新建 and ctrl+shift+n do nothing
+    hints: "主文件夹 / Home is a list of shortcuts, not a folder: nothing can be created there. To make a folder, first open the target folder (e.g. click 桌面 / Desktop in the left pane and check the window title), then 新建 > 文件夹 (or ctrl+shift+n), type the name and press Enter."
   WPS:
     aliases: [WPS Office, WPS]
     processes: [wps.exe, et.exe, wpp.exe]

@@ -34,7 +34,7 @@ def build_adapters(apps_cfg: dict) -> dict[str, AppAdapter]:
             raise ValueError(f"apps.{name}.adapter {kind!r} is unknown; known: {', '.join(ADAPTERS)}")
         if spec.get("send_to") and kind is None:
             raise ValueError(f"apps.{name}.send_to needs an adapter that can read the chat (e.g. adapter: wechat)")
-        if kind is None and not spec.get("hints"):
+        if kind is None and not spec.get("hints") and not spec.get("blocked_titles"):
             continue
         adapter = ADAPTERS.get(kind, AppAdapter)(spec)
         for proc in spec.get("processes", []):

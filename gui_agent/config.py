@@ -40,7 +40,7 @@ def load_config(path: str | None = None) -> dict:
         with open(local, encoding="utf-8") as f:
             cfg = _merge(cfg, yaml.safe_load(f) or {})
     # Relative paths are relative to the project root, not the CWD.
-    for section, key in (("capture", "save_dir"), ("ocr", "model_dir")):
+    for section, key in (("capture", "save_dir"),):
         p = cfg[section].get(key)
         if p and not os.path.isabs(p):
             cfg[section][key] = str(ROOT / p)

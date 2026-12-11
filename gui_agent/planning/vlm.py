@@ -13,7 +13,7 @@ from __future__ import annotations
 import base64
 import io
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from PIL import Image
@@ -46,7 +46,6 @@ class VLMReply:
     seconds: float
     model: str
     sent_size: tuple[int, int] | None = None     # (w, h) of the image the model actually got
-    meta: dict = field(default_factory=dict)      # Ollama response metadata (token counts, timings)
 
 
 class VLMClient:
@@ -91,7 +90,7 @@ class VLMClient:
         llm = self.llm if num_predict is None else self.llm.model_copy(update={"num_predict": num_predict})
         r = llm.invoke(messages, format=schema or ("json" if json_mode else None))
         text = str(r.content) or str(r.additional_kwargs.get("reasoning_content", ""))  # some models answer only there
-        return VLMReply(text, time.perf_counter() - t0, self.model, sent, dict(r.response_metadata))
+        return VLMReply(text, time.perf_counter() - t0, self.model, sent)
 
     def check(self) -> str | None:
         """None = Ollama answers and the model is pulled; else a sentence saying what to do.

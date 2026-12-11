@@ -43,7 +43,6 @@ class Decision:
     mark: int | None = None
     point: tuple[int, int] | None = None             # click point, screenshot pixels
     under: str | None = None                         # what is really at that point, e.g. "[Button] 关闭"
-    verified: bool | None = None                     # x/y click: target confirmed (True) / not checkable (None)
     single_line: bool = False                        # type/fill target is a one-line text field
     terminal: str | None = None                      # "done" | "ask_user" | "subtask_done" (no action to run)
     message: str = ""                                # done summary / question for the user
@@ -207,7 +206,7 @@ def validate_reply(text: str, marks: list[Mark], perception: PerceptionResult, a
             d.single_line = ((m.role in FIELD_ROLES or (m.kind == "ocr" and _FILE_NAME.match(m.text.strip())
                                                          and not _in_document(m, marks)))
                              and m.bbox.height <= SINGLE_LINE_MAX_H)
-            d.under, d.verified = f"[{m.role}] {m.text}".strip(), True
+            d.under = f"[{m.role}] {m.text}".strip()
         elif xy is not None:
             d.target = str(obj.get("target") or "").strip()
             if not d.target:
@@ -221,7 +220,7 @@ def validate_reply(text: str, marks: list[Mark], perception: PerceptionResult, a
             if at and not any(_names_match(_label(a), d.target) for a in at):
                 return _fail(d, f"the point ({xy[0]}, {xy[1]}) is on {at[0]!r}, not on {d.target!r}. "
                                 f"Use the mark number of {d.target!r} if it is listed")
-            d.verified = True if at else None          # nothing known there (no UIA/OCR): cannot check
+            # nothing known there (no UIA/OCR, e.g. a canvas): allowed, d.under stays None = not checkable
         elif d.kind not in ("scroll", "type"):
             return _fail(d, f"{d.kind} needs a 'mark' number (or x, y and target)")
 

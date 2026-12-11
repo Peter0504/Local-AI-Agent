@@ -164,7 +164,10 @@ class NotepadAdapter(AppAdapter):
         for _ in range(4):                        # the new tab takes a moment
             sleep(0.25)
             if _BLANK.match(title_of(hwnd).strip()):
-                return (f"the program opened a NEW blank tab (ctrl+n): Notepad had opened on {old!r}, left from an "
-                        f"earlier session and not named by the task - that tab is left unchanged; type into the new one")
+                # measured (accept fc50438, A20 r2): "opened a NEW blank tab" read as an instruction - the model
+                # clicked "Add New Tab" and landed on the old tab again; the note says it is already done
+                return (f"the program opened a NEW blank tab (ctrl+n), it is in front now: Notepad had opened on "
+                        f"{old!r}, left from an earlier session and not named by the task - that tab is left "
+                        f"unchanged. Type into the blank tab in front; do not open or switch tabs")
         log.info("notepad: ctrl+n did not bring a blank tab to the front (was %r)", old)
         return None
